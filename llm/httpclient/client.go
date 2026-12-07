@@ -13,8 +13,74 @@ import (
 	"net/url"
 	"time"
 
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	oteltrace "go.opentelemetry.io/otel/trace"
+
 	"github.com/looplj/axonhub/llm/streams"
 )
+
+// tracerName 用于上游调用 span 的 instrumentation scope，便于在 ClickStack 里
+// 按 scope 过滤“网关出站请求”。
+const tracerName = "github.com/looplj/axonhub/llm/httpclient"
+
+// tracer 每次从全局取，不缓存成包级变量。
+//
+// 原因：otel.Tracer(name) 返回的实例会绑定取用当时的全局 provider；若在包初始化
+// 阶段缓存，之后 otel.SetTracerProvider 换上的 provider 不会生效（测试里尤其明显，
+// 前一个用例的 provider 被 Shutdown 后 span 会直接丢失）。otel.Tracer 内部有缓存，
+// 每次调用开销可忽略。
+//
+// 这里有意不包 Transport：包装会改变 HttpClient.Transport 的动态类型，
+// 破坏既有调用方/测试对 *http.Transport 的依赖，也拿不到内层连接池。
+func tracer() oteltrace.Tracer {
+	return otel.Tracer(tracerName)
+}
+
+// doWithSpan 发起一次上游 HTTP 请求并记录 client span。
+//
+// 为什么要这一层：axonhub 之前只有 otelgin 产生的入站 span，缺上游调用 span 时
+// 无法回答“这个请求是网关自己慢，还是上游模型慢”。这里补上出站 span，并带：
+//   - server.address / server.port  → 落到哪个上游端点（与入站 span 的
+//     host.name 一起，能定位到具体网关里的具体上游）
+//   - http.request.method / url.full
+//   - http.response.status_code
+//
+// span 覆盖到响应头返回为止（TTFT 口径）；流式响应的整体时长由业务层已有的
+// metrics（first_token_latency_ms / latency_ms）负责，二者互补。
+func (hc *HttpClient) doWithSpan(ctx context.Context, rawReq *http.Request) (*http.Response, error) {
+	attrs := []attribute.KeyValue{
+		attribute.String("http.request.method", rawReq.Method),
+		attribute.String("url.full", rawReq.URL.String()),
+	}
+	if host := rawReq.URL.Hostname(); host != "" {
+		attrs = append(attrs, attribute.String("server.address", host))
+	}
+	if port := rawReq.URL.Port(); port != "" {
+		attrs = append(attrs, attribute.String("server.port", port))
+	}
+
+	ctx, span := tracer().Start(ctx, "HTTP "+rawReq.Method,
+		oteltrace.WithSpanKind(oteltrace.SpanKindClient),
+		oteltrace.WithAttributes(attrs...),
+	)
+	defer span.End()
+
+	resp, err := hc.client.Do(rawReq.WithContext(ctx))
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return nil, err
+	}
+
+	span.SetAttributes(attribute.Int("http.response.status_code", resp.StatusCode))
+	if resp.StatusCode >= 400 {
+		span.SetStatus(codes.Error, resp.Status)
+	}
+
+	return resp, nil
+}
 
 // HttpClient implements the HttpClient interface.
 type HttpClient struct {
@@ -205,7 +271,7 @@ func (hc *HttpClient) Do(ctx context.Context, request *Request) (*Response, erro
 
 	rawReq.Header.Set("Accept", "application/json")
 
-	rawResp, err := hc.client.Do(rawReq)
+	rawResp, err := hc.doWithSpan(ctx, rawReq)
 	if err != nil {
 		return nil, fmt.Errorf("HTTP request failed: %w", err)
 	}
@@ -278,7 +344,7 @@ func (hc *HttpClient) DoStream(ctx context.Context, request *Request) (streams.S
 	rawReq.Header.Set("Connection", "keep-alive")
 
 	// Execute request
-	rawResp, err := hc.client.Do(rawReq)
+	rawResp, err := hc.doWithSpan(ctx, rawReq)
 	if err != nil {
 		return nil, fmt.Errorf("HTTP stream request failed: %w", err)
 	}
