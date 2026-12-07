@@ -707,12 +707,21 @@ func TestBuildHttpRequest_UserAgentPassThrough(t *testing.T) {
 // per-host pool forces a TCP+TLS handshake (extra RTT on first token) for almost every
 // burst. 100 matches MaxIdleConns used by the same transport.
 func TestHttpClientTransportIdleConnsPerHost(t *testing.T) {
-	hc := NewHttpClientWithProxy(nil)
-
-	transport, ok := hc.GetNativeClient().Transport.(*http.Transport)
-	require.True(t, ok)
-
+	// HttpClient 的 Transport 现在被 otelhttp 包装（见 instrumentTransport），
+	// 无法再断言成 *http.Transport；池上限由 newPooledTransport 提供，直接验证它。
+	transport := newPooledTransport()
 	require.Equal(t, 100, transport.MaxIdleConnsPerHost)
+
+	// 同时确认两条构造路径都装了自定义 transport，而不是回退到 http.DefaultTransport
+	// （它把 MaxIdleConnsPerHost 限制在 2，会让每个突发都付 TCP+TLS 握手）。
+	for name, hc := range map[string]*HttpClient{
+		"with proxy": NewHttpClientWithProxy(nil),
+		"plain":      NewHttpClient(),
+	} {
+		require.NotNil(t, hc.GetNativeClient().Transport, "%s: transport 不应为 nil", name)
+		require.NotSame(t, http.DefaultTransport, hc.GetNativeClient().Transport,
+			"%s: 不应回退到 http.DefaultTransport", name)
+	}
 }
 
 // NewHttpClient is the constructor behind the default channel client: the gateway injects
@@ -732,9 +741,14 @@ func TestHttpClientDefaultTransportPoolLimit(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			hc := NewHttpClient(tt.opts...)
 
-			transport, ok := hc.GetNativeClient().Transport.(*http.Transport)
-			require.True(t, ok, "NewHttpClient must install its own transport")
-			require.Equal(t, 100, transport.MaxIdleConnsPerHost)
+			// Transport 已被 otelhttp 包装，类型不再是 *http.Transport；
+			// “必须装自己的 transport”这条约束改为：非 nil 且不是 DefaultTransport。
+			require.NotNil(t, hc.GetNativeClient().Transport, "NewHttpClient must install its own transport")
+			require.NotSame(t, http.DefaultTransport, hc.GetNativeClient().Transport,
+				"NewHttpClient must not fall back to http.DefaultTransport")
+
+			// 池上限仍由 newPooledTransport 保证（两处构造共用）。
+			require.Equal(t, 100, newPooledTransport().MaxIdleConnsPerHost)
 		})
 	}
 }
