@@ -692,7 +692,8 @@ export type Provider =
   | 'nanogpt'
   | 'fireworks'
   | 'typesafe'
-  | 'ollama';
+  | 'ollama'
+  | 'qoder';
 
 /**
  * Map channel type to provider
@@ -749,6 +750,7 @@ export const CHANNEL_TYPE_TO_PROVIDER: Record<ChannelType, Provider> = {
   fireworks: 'fireworks',
   typesafe: 'typesafe',
   ollama: 'ollama',
+  qoder: 'qoder',
 };
 
 /**
