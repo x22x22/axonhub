@@ -22,6 +22,7 @@ import (
 	"github.com/looplj/axonhub/llm/transformer/gemini/vertex"
 	"github.com/looplj/axonhub/llm/transformer/openai/codex"
 	"github.com/looplj/axonhub/llm/transformer/openai/copilot"
+	"github.com/looplj/axonhub/llm/transformer/qoder"
 )
 
 const providerConfCacheDuration = 1 * time.Hour
@@ -325,6 +326,12 @@ func (f *ModelFetcher) FetchModels(ctx context.Context, input FetchModelsInput) 
 		httpClient = f.httpClient.WithProxy(proxyConfig)
 	}
 
+	// Qoder speaks its own catalog protocol: the route is signed and the response
+	// is grouped by surface, so the generic OpenAI model endpoint does not apply.
+	if channelType == channel.TypeQoder {
+		return f.fetchQoderModels(ctx, input.BaseURL, apiKey, httpClient)
+	}
+
 	if channelType.IsGemini() {
 		models, err := f.fetchGeminiModels(ctx, httpClient, req)
 		if err != nil {
@@ -382,6 +389,32 @@ func (f *ModelFetcher) FetchModels(ctx context.Context, input FetchModelsInput) 
 		Models: lo.Uniq(models),
 		Error:  nil,
 	}, nil
+}
+
+// fetchQoderModels discovers models through the Qoder catalog route.
+func (f *ModelFetcher) fetchQoderModels(
+	ctx context.Context,
+	baseURL, apiKey string,
+	httpClient *httpclient.HttpClient,
+) (*FetchModelsResult, error) {
+	models, err := qoder.FetchModels(ctx, qoder.CatalogConfig{
+		BaseURL:        baseURL,
+		CredentialType: qoder.CredentialAuto,
+		APIKey:         apiKey,
+		HTTPClient:     httpClient,
+	})
+	if err != nil {
+		return &FetchModelsResult{
+			Models: []ModelIdentify{},
+			Error:  lo.ToPtr(fmt.Sprintf("failed to fetch models: %v", err)),
+		}, nil
+	}
+
+	identifiers := lo.Map(models, func(model qoder.CatalogModel, _ int) ModelIdentify {
+		return ModelIdentify{ID: model.ID}
+	})
+
+	return &FetchModelsResult{Models: lo.Uniq(identifiers)}, nil
 }
 
 type geminiListModelsResponse struct {

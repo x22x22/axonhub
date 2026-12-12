@@ -30,6 +30,7 @@ import {
   Ollama
 } from '@lobehub/icons';
 import { NanoGPTIcon } from '../components/nanogpt-icon';
+import { QoderIcon } from '../components/qoder-icon';
 import { TypeSafeIcon } from '../components/typesafe-icon';
 import { CHANNEL_CONFIGS } from './config_channels';
 import { ApiFormat, ChannelType } from './schema';
@@ -244,6 +245,12 @@ export const PROVIDER_CONFIGS: Record<string, ProviderConfig> = {
     icon: Ollama,
     color: 'bg-slate-100 text-slate-800 border-slate-200',
     channelTypes: ['ollama'],
+  },
+  qoder: {
+    provider: 'qoder',
+    icon: QoderIcon,
+    color: 'bg-gray-900 text-white border-gray-900',
+    channelTypes: ['qoder'],
   },
 };
 

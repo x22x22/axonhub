@@ -269,7 +269,9 @@ func (hc *HttpClient) Do(ctx context.Context, request *Request) (*Response, erro
 		return nil, fmt.Errorf("failed to build HTTP request: %w", err)
 	}
 
-	rawReq.Header.Set("Accept", "application/json")
+	if !request.PreserveAcceptHeader {
+		rawReq.Header.Set("Accept", "application/json")
+	}
 
 	rawResp, err := hc.doWithSpan(ctx, rawReq)
 	if err != nil {
@@ -304,6 +306,7 @@ func (hc *HttpClient) Do(ctx context.Context, request *Request) (*Response, erro
 			Status:     rawResp.Status,
 			Body:       body,
 			Headers:    rawResp.Header,
+			Request:    request,
 		}
 	}
 
@@ -379,6 +382,7 @@ func (hc *HttpClient) DoStream(ctx context.Context, request *Request) (streams.S
 			Status:     rawResp.Status,
 			Body:       body,
 			Headers:    rawResp.Header,
+			Request:    request,
 		}
 	}
 
@@ -428,6 +432,12 @@ func BuildHttpRequest(
 	}
 
 	for k := range libManagedHeaders {
+		// A caller that opted in keeps its own Accept-Encoding; everything else
+		// stays library-managed.
+		if k == "Accept-Encoding" && request.PreserveAcceptEncoding {
+			continue
+		}
+
 		httpReq.Header.Del(k)
 	}
 

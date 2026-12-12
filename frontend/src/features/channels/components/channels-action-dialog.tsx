@@ -2042,6 +2042,11 @@ export function ChannelsActionDialog({ currentRow, duplicateFromRow, open, onOpe
                                       <p className='text-muted-foreground text-xs'>{t('channels.dialogs.fields.apiKey.multiLineHint')}</p>
                                     </>
                                   )}
+                                  {selectedType === 'qoder' && (
+                                    <p className='text-muted-foreground text-xs'>
+                                      {t('channels.dialogs.fields.apiKey.qoderCredentialHint')}
+                                    </p>
+                                  )}
                                   <FormMessage />
                                 </div>
                               </FormItem>

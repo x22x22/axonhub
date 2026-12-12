@@ -74,6 +74,7 @@ export const channelTypeSchema = z.enum([
   'nanogpt_responses',
   'fireworks',
   'ollama',
+  'qoder',
 ]);
 export type ChannelType = z.infer<typeof channelTypeSchema>;
 

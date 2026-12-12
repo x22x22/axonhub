@@ -1144,6 +1144,8 @@ enum ChannelType @goModel(model: "github.com/looplj/axonhub/internal/ent/channel
   nanogpt_responses
   ollama
   typesafe
+  bailian_systemone
+  qoder
 }
 """
 ChannelWhereInput is used for filtering Channel objects.
