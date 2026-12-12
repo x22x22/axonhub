@@ -79,6 +79,11 @@ type Error struct {
 	Status     string      `json:"status"`
 	Body       []byte      `json:"body"`
 	Headers    http.Header `json:"-"` // HTTP response headers (not serialized)
+
+	// Request is the request that produced this error. It lets an outbound
+	// transformer recover per-request context (for example which credential was
+	// used) when classifying a failure.
+	Request *Request `json:"-"`
 }
 
 func (e *Error) Error() string {

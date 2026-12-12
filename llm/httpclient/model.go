@@ -66,8 +66,13 @@ type Request struct {
 	// transformer instead of the "application/json" default applied by Do.
 	// Use it for upstreams that answer a non-streaming request with an event stream.
 	PreserveAcceptHeader bool `json:"-"`
-}
 
+	// PreserveAcceptEncoding when set to true, keeps the Accept-Encoding header
+	// built by the transformer instead of letting the transport negotiate gzip.
+	// Use it for event streams, where a transparent compression round trip
+	// buffers the first token.
+	PreserveAcceptEncoding bool `json:"-"`
+}
 
 // AuthConfig represents authentication configuration.
 type AuthConfig struct {

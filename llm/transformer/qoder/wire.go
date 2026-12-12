@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/looplj/axonhub/llm/httpclient"
 	"github.com/looplj/axonhub/llm/transformer/openai"
@@ -23,6 +22,18 @@ const (
 	defaultMaxToken = 32768
 	businessNameMax = 30
 	doneMarker      = "[DONE]"
+
+	// contextEchoMaxRunes bounds the two copies of the last user message the
+	// envelope carries. The authoritative text is already in `messages`; these
+	// fields are echoes, and the body is signed and encoded, so an unbounded copy
+	// would inflate every request.
+	contextEchoMaxRunes = 8192
+
+	// The image budget mirrors the reference client: an inline image is carried
+	// as a data URL, which inflates by 4/3 and is then encoded again, so an
+	// unbounded request would be rejected by the gateway with no useful message.
+	maxImagesPerRequest     = 50
+	maxImageBytesPerRequest = 50 << 20
 )
 
 // chatContext mirrors the chat_context envelope the Qoder agent route expects.
@@ -46,10 +57,11 @@ type contextModel struct {
 }
 
 type modelConfig struct {
-	Key             string `json:"key"`
-	IsReasoning     bool   `json:"is_reasoning"`
-	MaxOutputTokens int64  `json:"max_output_tokens"`
-	Source          string `json:"source"`
+	Key             string         `json:"key"`
+	IsReasoning     bool           `json:"is_reasoning"`
+	MaxOutputTokens int64          `json:"max_output_tokens"`
+	Source          string         `json:"source"`
+	ContextConfig   map[string]any `json:"context_config,omitempty"`
 }
 
 type business struct {
@@ -91,9 +103,16 @@ type requestBody struct {
 }
 
 // buildRequestBody converts an OpenAI-shaped request into the Qoder agent payload.
-func buildRequestBody(oaiReq *openai.Request) ([]byte, error) {
+//
+// model may be nil when the catalog is unavailable; task carries the identity
+// that keeps one agent turn grouped on the upstream side.
+func buildRequestBody(oaiReq *openai.Request, model *CatalogModel, task taskIdentity) ([]byte, error) {
 	if oaiReq == nil {
 		return nil, fmt.Errorf("qoder: openai request is nil")
+	}
+
+	if err := validateImageBudget(oaiReq); err != nil {
+		return nil, err
 	}
 
 	messages, err := json.Marshal(oaiReq.Messages)
@@ -109,12 +128,20 @@ func buildRequestBody(oaiReq *openai.Request) ([]byte, error) {
 		}
 	}
 
-	maxTokens := int64(defaultMaxToken)
+	modelMaxTokens := int64(defaultMaxToken)
+	if model != nil && model.MaxOutputTokens > 0 {
+		modelMaxTokens = model.MaxOutputTokens
+	}
+
+	// The request may ask for more than the model can produce; the gateway rejects
+	// or silently truncates that, so the catalog bound wins.
+	maxTokens := modelMaxTokens
+
 	switch {
 	case oaiReq.MaxCompletionTokens != nil && *oaiReq.MaxCompletionTokens > 0:
-		maxTokens = *oaiReq.MaxCompletionTokens
+		maxTokens = min(*oaiReq.MaxCompletionTokens, modelMaxTokens)
 	case oaiReq.MaxTokens != nil && *oaiReq.MaxTokens > 0:
-		maxTokens = *oaiReq.MaxTokens
+		maxTokens = min(*oaiReq.MaxTokens, modelMaxTokens)
 	}
 
 	parameters := map[string]any{"max_tokens": maxTokens}
@@ -135,7 +162,7 @@ func buildRequestBody(oaiReq *openai.Request) ([]byte, error) {
 		}
 	}
 
-	isReasoning := false
+	isReasoning := model != nil && model.IsReasoning
 	if effort := oaiReq.ReasoningEffort; effort != "" {
 		parameters["reasoning_effort"] = effort
 		isReasoning = effort != "none"
@@ -146,14 +173,19 @@ func buildRequestBody(oaiReq *openai.Request) ([]byte, error) {
 		modelKey = "auto"
 	}
 
-	lastUserText := lastUserText(oaiReq)
-	requestID := randomUUID()
+	source := "system"
+	if model != nil && model.Source != "" {
+		source = model.Source
+	}
+
+	echo := truncateRunes(lastUserText(oaiReq), contextEchoMaxRunes)
 
 	body := requestBody{
-		RequestID:      requestID,
-		ChatRecordID:   requestID,
-		RequestSetID:   requestID,
-		SessionID:      requestID,
+		// Only these two are minted per call; the rest identify the task.
+		RequestID:      randomUUID(),
+		ChatRecordID:   randomUUID(),
+		RequestSetID:   task.RequestSetID,
+		SessionID:      task.SessionID,
 		Stream:         true,
 		ChatTask:       chatTaskFree,
 		IsReply:        true,
@@ -177,25 +209,26 @@ func buildRequestBody(oaiReq *openai.Request) ([]byte, error) {
 			Extra: chatContextExt{
 				Context:         []any{},
 				ModelConfig:     contextModel{Key: modelKey, IsReasoning: isReasoning},
-				OriginalContent: lastUserText,
+				OriginalContent: echo,
 			},
 			Features: []string{},
-			Text:     lastUserText,
+			Text:     echo,
 		},
 		ModelConfig: modelConfig{
 			Key:             modelKey,
 			IsReasoning:     isReasoning,
 			MaxOutputTokens: maxTokens,
-			Source:          "system",
+			Source:          source,
+			ContextConfig:   contextConfigFor(model),
 		},
 		Business: business{
 			Product: "cli",
 			Version: "1.0.0",
 			Type:    "agent",
 			Stage:   "start",
-			ID:      randomUUID(),
-			Name:    truncateRunes(lastUserText, businessNameMax),
-			BeginAt: time.Now().UnixMilli(),
+			ID:      task.BusinessID,
+			Name:    truncateRunes(lastUserText(oaiReq), businessNameMax),
+			BeginAt: task.BeginAt,
 		},
 	}
 
@@ -207,6 +240,49 @@ func buildRequestBody(oaiReq *openai.Request) ([]byte, error) {
 	return encoded, nil
 }
 
+// validateImageBudget rejects a request whose inline images exceed what the
+// gateway accepts, instead of letting it fail upstream with an opaque status.
+func validateImageBudget(oaiReq *openai.Request) error {
+	images := 0
+	total := 0
+
+	for _, msg := range oaiReq.Messages {
+		for _, part := range msg.Content.MultipleContent {
+			if part.Type != "image_url" || part.ImageURL == nil {
+				continue
+			}
+
+			images++
+			total += dataURLBytes(part.ImageURL.URL)
+		}
+	}
+
+	if images > maxImagesPerRequest {
+		return fmt.Errorf("qoder: request carries %d images, the limit is %d", images, maxImagesPerRequest)
+	}
+
+	if total > maxImageBytesPerRequest {
+		return fmt.Errorf("qoder: request carries %d bytes of inline images, the limit is %d",
+			total, maxImageBytesPerRequest)
+	}
+
+	return nil
+}
+
+// dataURLBytes is the decoded size of an inline image, or 0 for a remote URL.
+func dataURLBytes(url string) int {
+	const prefix = "base64,"
+
+	index := strings.Index(url, prefix)
+	if index < 0 {
+		return 0
+	}
+
+	encoded := len(url) - index - len(prefix)
+
+	return encoded / 4 * 3
+}
+
 // lastUserText returns the text of the last user message, used for the chat_context echo.
 func lastUserText(oaiReq *openai.Request) string {
 	for i := len(oaiReq.Messages) - 1; i >= 0; i-- {
@@ -215,22 +291,41 @@ func lastUserText(oaiReq *openai.Request) string {
 			continue
 		}
 
-		if msg.Content.Content != nil {
-			return *msg.Content.Content
-		}
-
-		var parts []string
-
-		for _, part := range msg.Content.MultipleContent {
-			if part.Type == "text" && part.Text != nil {
-				parts = append(parts, *part.Text)
-			}
-		}
-
-		return strings.Join(parts, "")
+		return messageText(msg)
 	}
 
 	return ""
+}
+
+// openingUserText is the first user message, which identifies the conversation.
+func openingUserText(oaiReq *openai.Request) string {
+	for _, msg := range oaiReq.Messages {
+		if msg.Role != "user" {
+			continue
+		}
+
+		if text := messageText(msg); text != "" {
+			return text
+		}
+	}
+
+	return ""
+}
+
+func messageText(msg openai.Message) string {
+	if msg.Content.Content != nil {
+		return *msg.Content.Content
+	}
+
+	var parts []string
+
+	for _, part := range msg.Content.MultipleContent {
+		if part.Type == "text" && part.Text != nil {
+			parts = append(parts, *part.Text)
+		}
+	}
+
+	return strings.Join(parts, "")
 }
 
 func truncateRunes(s string, max int) string {
@@ -240,6 +335,119 @@ func truncateRunes(s string, max int) string {
 	}
 
 	return string(runes[:max])
+}
+
+// frameProbe reads the handful of fields that decide what a frame is.
+//
+// A struct with json.RawMessage fields is used instead of a map so the hot path
+// does not allocate a map per frame: the stream carries one frame per token.
+type frameProbe struct {
+	StatusCodeValue json.RawMessage `json:"statusCodeValue"`
+	Body            json.RawMessage `json:"body"`
+	Choices         json.RawMessage `json:"choices"`
+	Usage           json.RawMessage `json:"usage"`
+	Error           json.RawMessage `json:"error"`
+	ErrorCode       json.RawMessage `json:"errorCode"`
+	Code            json.RawMessage `json:"code"`
+}
+
+// present reports whether a raw field carried a value.
+func present(raw json.RawMessage) bool {
+	return len(raw) > 0 && string(raw) != "null"
+}
+
+// hasRealError reports whether an `error` field carries an actual failure.
+//
+// Qoder uses a falsy sentinel (`error: false`, `error: {}`, `error: ""`) to say
+// "no error", and the OpenAI decoder treats the mere presence of the key as a
+// stream error, so the sentinel must not be forwarded as-is.
+func hasRealError(raw json.RawMessage) bool {
+	if !present(raw) {
+		return false
+	}
+
+	var asString string
+	if err := json.Unmarshal(raw, &asString); err == nil {
+		return strings.TrimSpace(asString) != ""
+	}
+
+	var asObject map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &asObject); err == nil {
+		return len(asObject) > 0
+	}
+
+	return false
+}
+
+// isModelChunk reports whether a frame carries model output or an error.
+func isModelChunk(probe *frameProbe) bool {
+	return present(probe.Choices) || present(probe.Usage) || hasRealError(probe.Error)
+}
+
+// innerFailure reports whether a frame announces a failure without any model
+// output: a 200 stream that carries only a business code and a message.
+//
+// A frame that still parses as a completion is never read as a failure.
+func innerFailure(probe *frameProbe) bool {
+	if present(probe.Choices) || present(probe.Usage) {
+		return false
+	}
+
+	if hasRealError(probe.Error) {
+		// Forwarded as-is; the OpenAI decoder turns it into a stream error.
+		return false
+	}
+
+	code := rawCode(probe.ErrorCode)
+	if code == "" {
+		code = rawCode(probe.Code)
+	}
+
+	return code != "" && code != "0" && code != "200"
+}
+
+// rawCode renders a code field as a string, whether it is a number or a string.
+func rawCode(raw json.RawMessage) string {
+	if !present(raw) {
+		return ""
+	}
+
+	var asString string
+	if err := json.Unmarshal(raw, &asString); err == nil {
+		return strings.TrimSpace(asString)
+	}
+
+	var asNumber json.Number
+	if err := json.Unmarshal(raw, &asNumber); err == nil {
+		return asNumber.String()
+	}
+
+	return ""
+}
+
+// envelopeStatus reads statusCodeValue, which the gateway may send as a number or
+// as a string. The second result is false when the field is absent.
+func envelopeStatus(raw json.RawMessage) (int, bool) {
+	if !present(raw) {
+		return 0, false
+	}
+
+	var asInt int
+	if err := json.Unmarshal(raw, &asInt); err == nil {
+		return asInt, true
+	}
+
+	var asString string
+	if err := json.Unmarshal(raw, &asString); err == nil {
+		var parsed int
+		if _, err := fmt.Sscanf(strings.TrimSpace(asString), "%d", &parsed); err == nil {
+			return parsed, true
+		}
+	}
+
+	// An unreadable status cannot be trusted: report it as a failure rather than
+	// letting a rejection travel as a normal frame.
+	return http.StatusBadGateway, true
 }
 
 // unwrapEnvelope returns the inner model payload for one SSE frame.
@@ -258,38 +466,26 @@ func unwrapEnvelope(data []byte) ([]byte, error) {
 		return trimmed, nil
 	}
 
-	var frame map[string]json.RawMessage
-	if err := json.Unmarshal(trimmed, &frame); err != nil {
+	var outer frameProbe
+	if err := json.Unmarshal(trimmed, &outer); err != nil {
 		// Not JSON: nothing the OpenAI decoder can read, so drop it instead of
 		// failing the whole stream.
 		return nil, nil
 	}
 
-	if raw, ok := frame["statusCodeValue"]; ok {
-		var status int
-		if err := json.Unmarshal(raw, &status); err == nil && status != 200 {
-			return nil, &upstreamError{status: status, body: string(rawBody(frame["body"]))}
-		}
+	if status, ok := envelopeStatus(outer.StatusCodeValue); ok && (status < 200 || status > 299) {
+		return nil, &upstreamError{status: status, body: string(rawBody(outer.Body))}
 	}
 
-	rawBody, hasBody := frame["body"]
-	if !hasBody {
+	if !present(outer.Body) {
 		// Not an envelope: forward only frames that look like model chunks.
-		if isModelChunk(frame) {
-			return trimmed, nil
-		}
-
-		return nil, nil
+		return forwardChunk(trimmed, &outer)
 	}
 
 	var body string
-	if err := json.Unmarshal(rawBody, &body); err != nil {
+	if err := json.Unmarshal(outer.Body, &body); err != nil {
 		// A non-string body is not an envelope either; fall back to the chunk test.
-		if isModelChunk(frame) {
-			return trimmed, nil
-		}
-
-		return nil, nil
+		return forwardChunk(trimmed, &outer)
 	}
 
 	body = strings.TrimSpace(body)
@@ -299,97 +495,138 @@ func unwrapEnvelope(data []byte) ([]byte, error) {
 		return nil, nil
 	case body == doneMarker:
 		return []byte(doneMarker), nil
+	case strings.HasPrefix(body, "[EXCEED_QUOTA]"):
+		// Quota exhaustion arrives as a marker, not as a model payload. Dropping it
+		// would hand the client a silently truncated answer.
+		return nil, &upstreamError{status: http.StatusOK, body: body}
+	case strings.HasPrefix(body, "[NOT_EXCEED_QUOTA]"), strings.HasPrefix(body, "[NOTIFICATIONS]#"):
+		return nil, nil
 	}
 
-	var inner map[string]json.RawMessage
+	var inner frameProbe
 	if err := json.Unmarshal([]byte(body), &inner); err != nil {
 		// Quota markers and notification frames are not model payloads.
 		return nil, nil
 	}
 
+	if innerFailure(&inner) {
+		return nil, &upstreamError{status: http.StatusOK, body: body}
+	}
+
 	// An envelope may also wrap a frame that carries nothing the OpenAI decoder
 	// reads (timing metadata, notifications). Forwarding it would inject an empty
 	// response into the stream, so drop it the same way a bare frame is dropped.
-	if !isModelChunk(inner) {
+	return forwardChunk([]byte(body), &inner)
+}
+
+// forwardChunk returns the payload to hand to the OpenAI decoder, or nil to drop it.
+func forwardChunk(raw []byte, probe *frameProbe) ([]byte, error) {
+	if !isModelChunk(probe) {
 		return nil, nil
 	}
 
-	return []byte(body), nil
-}
+	out := raw
 
-// upstreamError is a failure the Qoder gateway reported inside an otherwise
-// successful stream envelope.
-type upstreamError struct {
-	status int
-	body   string
-}
-
-func (e *upstreamError) Error() string {
-	return fmt.Sprintf("qoder upstream returned status %d: %s", e.status, truncateForError([]byte(e.body)))
-}
-
-// authCodes are the upstream codes that mean the presented credential is no
-// longer usable, so the cached one must be dropped and exchanged again.
-var authCodes = map[string]bool{
-	"101":    true, // signature invalid
-	"105":    true, // auth
-	"100401": true, // unauthorized
-}
-
-// isAuthFailure reports whether this failure should evict the cached credential.
-//
-// 403 is overloaded upstream: besides the auth codes it also carries 112 (quota
-// exhausted) and 10605 (queued). Re-exchanging cannot fix either, and evicting on
-// them would drop a healthy credential on every request.
-func (e *upstreamError) isAuthFailure() bool {
-	if e.status == http.StatusUnauthorized {
-		return true
-	}
-
-	if e.status != http.StatusForbidden {
-		return false
-	}
-
-	return authCodes[codeFromBody(e.body)]
-}
-
-// codeFromBody extracts the upstream business code from an error body.
-func codeFromBody(body string) string {
-	var payload struct {
-		Code json.RawMessage `json:"code"`
-	}
-
-	if err := json.Unmarshal([]byte(body), &payload); err != nil || len(payload.Code) == 0 {
-		return ""
-	}
-
-	var asString string
-	if err := json.Unmarshal(payload.Code, &asString); err == nil {
-		return asString
-	}
-
-	var asNumber json.Number
-	if err := json.Unmarshal(payload.Code, &asNumber); err == nil {
-		return asNumber.String()
-	}
-
-	return ""
-}
-
-// isAuthStatus reports whether an HTTP-level failure should evict the cached credential.
-func isAuthStatus(status int, body []byte) bool {
-	return (&upstreamError{status: status, body: string(body)}).isAuthFailure()
-}
-
-// isModelChunk reports whether a frame carries model output or an error.
-func isModelChunk(frame map[string]json.RawMessage) bool {
-	for _, key := range []string{"choices", "usage", "error"} {
-		if _, ok := frame[key]; ok {
-			return true
+	// A falsy error sentinel would be read as a stream error by the OpenAI decoder,
+	// so strip the key. This is the only path that re-marshals, and it is rare.
+	if present(probe.Error) && !hasRealError(probe.Error) {
+		stripped, ok := stripErrorKey(out)
+		if !ok {
+			return nil, nil
 		}
+
+		out = stripped
 	}
 
-	return false
+	return normalizeUsage(out), nil
+}
+
+// stripErrorKey removes the `error` key from a chunk that only carried a sentinel.
+func stripErrorKey(raw []byte) ([]byte, bool) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return nil, false
+	}
+
+	delete(fields, "error")
+
+	out, err := json.Marshal(fields)
+	if err != nil {
+		return nil, false
+	}
+
+	return out, true
+}
+
+// cacheWriteField is the usage field Qoder reports for cache writes. The OpenAI
+// decoder reads a different spelling, so it would otherwise be dropped and the
+// cache-write cost would never be accounted.
+const cacheWriteField = "cache_write_tokens"
+
+// normalizeUsage renames Qoder's cache-write usage field onto the name the shared
+// decoder reads. It only touches a frame that actually carries the field, which
+// is one frame per stream.
+func normalizeUsage(raw []byte) []byte {
+	if !bytes.Contains(raw, []byte(cacheWriteField)) {
+		return raw
+	}
+
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return raw
+	}
+
+	usageRaw, ok := fields["usage"]
+	if !ok {
+		return raw
+	}
+
+	var usage map[string]json.RawMessage
+	if err := json.Unmarshal(usageRaw, &usage); err != nil {
+		return raw
+	}
+
+	detailsRaw, ok := usage["prompt_tokens_details"]
+	if !ok {
+		return raw
+	}
+
+	var details map[string]json.RawMessage
+	if err := json.Unmarshal(detailsRaw, &details); err != nil {
+		return raw
+	}
+
+	writeRaw, ok := details[cacheWriteField]
+	if !ok {
+		return raw
+	}
+
+	if _, exists := details["write_cached_tokens"]; !exists {
+		details["write_cached_tokens"] = writeRaw
+	}
+
+	delete(details, cacheWriteField)
+
+	newDetails, err := json.Marshal(details)
+	if err != nil {
+		return raw
+	}
+
+	usage["prompt_tokens_details"] = newDetails
+
+	newUsage, err := json.Marshal(usage)
+	if err != nil {
+		return raw
+	}
+
+	fields["usage"] = newUsage
+
+	out, err := json.Marshal(fields)
+	if err != nil {
+		return raw
+	}
+
+	return out
 }
 
 // rawBody renders a frame body for an error message, whether it is a string or not.
@@ -429,4 +666,19 @@ func parseSSEBody(raw []byte) ([]*httpclient.StreamEvent, error) {
 	}
 
 	return events, nil
+}
+
+// hasDoneMarker reports whether a frame set ended with the stream terminator.
+func hasDoneMarker(events []*httpclient.StreamEvent) bool {
+	for _, event := range events {
+		if event == nil {
+			continue
+		}
+
+		if bytes.Equal(bytes.TrimSpace(event.Data), []byte(doneMarker)) {
+			return true
+		}
+	}
+
+	return false
 }

@@ -1,18 +1,31 @@
 package qoder
 
 import (
-	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
 
 	"golang.org/x/sync/singleflight"
+
+	"github.com/looplj/axonhub/llm/httpclient"
 )
+
+// httpDoer is the subset of the axonhub HTTP client the identity calls need.
+//
+// Using it instead of a bare *http.Client keeps the channel proxy, TLS and
+// connection-pool settings the rest of the request path already uses; a token
+// exchange that bypassed the channel proxy would fail on exactly the networks
+// that need one.
+type httpDoer interface {
+	Do(ctx context.Context, req *httpclient.Request) (*httpclient.Response, error)
+}
 
 // CredentialType selects which Qoder identity flow a configured key belongs to.
 type CredentialType string
@@ -31,15 +44,16 @@ const (
 	serviceAccountKeyPrefix = "sa-"
 	personalTokenPrefix     = "pt-"
 
-	defaultTokenTTL      = time.Hour
-	defaultJobTokenTTL   = 24 * time.Hour
+	defaultTokenTTL    = time.Hour
+	defaultJobTokenTTL = 24 * time.Hour
+	// conservativeTokenTTL is used when the upstream states an expiry this client
+	// cannot read. Caching a token for a day when it really lives for minutes
+	// would replay an expired token on every request.
+	conservativeTokenTTL = time.Hour
 	expirySafetyMargin   = 5 * time.Minute
 	identityHTTPTimeout  = 15 * time.Second
 	maxIdentityBodyBytes = 1 << 20
 )
-
-// nowUnix is indirected so tests can pin the clock.
-var nowUnix = func() int64 { return time.Now().Unix() }
 
 // resolveCredentialType infers the credential flow when the channel leaves it on auto.
 func resolveCredentialType(configured CredentialType, key string) CredentialType {
@@ -77,40 +91,95 @@ type cachedToken struct {
 	pat         *patCredentials
 }
 
+// credentialID is the cache key for a configured credential.
+//
+// The raw key never leaves this package: requests carry only this digest, so a
+// logged request cannot leak a service account key or a personal access token.
+func credentialID(key string) string {
+	sum := sha256.Sum256([]byte(key))
+
+	return hex.EncodeToString(sum[:])
+}
+
 // tokenManager resolves and caches Qoder credentials per configured key.
 type tokenManager struct {
 	identityURL string
-	httpClient  *http.Client
 	credType    CredentialType
 
-	// flight collapses concurrent exchanges of the same key into one call.
+	clientMu sync.RWMutex
+	client   httpDoer
+
+	// flight collapses concurrent exchanges of the same credential into one call.
 	// The upstream retires the previous job token when a new one is issued, so
 	// two racing exchanges would invalidate each other's credential.
 	flight singleflight.Group
 
 	mu    sync.Mutex
 	cache map[string]*cachedToken
+	// gen counts invalidations per credential. An exchange that started before an
+	// invalidation must not write its result back, or it would resurrect a
+	// credential the upstream has already rejected.
+	gen map[string]uint64
+
+	catalogMu     sync.Mutex
+	catalog       map[string]catalogSnapshot
+	catalogFlight singleflight.Group
 }
 
-func newTokenManager(identityURL string, credType CredentialType, client *http.Client) *tokenManager {
-	if client == nil {
-		client = &http.Client{Timeout: identityHTTPTimeout}
-	}
-
+func newTokenManager(identityURL string, credType CredentialType, client *httpclient.HttpClient) *tokenManager {
 	return &tokenManager{
 		identityURL: strings.TrimSuffix(identityURL, "/"),
-		httpClient:  client,
 		credType:    credType,
+		client:      doerOrDefault(client),
 		cache:       make(map[string]*cachedToken),
+		gen:         make(map[string]uint64),
+		catalog:     make(map[string]catalogSnapshot),
 	}
 }
 
-// cached returns a still-valid credential for a key, or nil.
-func (m *tokenManager) cached(key string) *cachedToken {
+// doerOrDefault converts a possibly nil client into a usable doer.
+//
+// The parameter is the concrete type on purpose: a nil *httpclient.HttpClient
+// stored in the httpDoer interface would compare unequal to nil and then panic on
+// the first call.
+func doerOrDefault(client *httpclient.HttpClient) httpDoer {
+	if client == nil {
+		return defaultDoer()
+	}
+
+	return client
+}
+
+// defaultDoer is the client used when a caller supplies none.
+func defaultDoer() httpDoer {
+	return httpclient.NewHttpClient()
+}
+
+// setClient swaps the client, so a channel that changed its proxy takes effect
+// without discarding the cached credentials.
+func (m *tokenManager) setClient(client *httpclient.HttpClient) {
+	if client == nil {
+		return
+	}
+
+	m.clientMu.Lock()
+	m.client = client
+	m.clientMu.Unlock()
+}
+
+func (m *tokenManager) doer() httpDoer {
+	m.clientMu.RLock()
+	defer m.clientMu.RUnlock()
+
+	return m.client
+}
+
+// cached returns a still-valid credential for an id, or nil.
+func (m *tokenManager) cached(id string) *cachedToken {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	entry, ok := m.cache[key]
+	entry, ok := m.cache[id]
 	if ok && time.Now().Add(expirySafetyMargin).Before(entry.expiresAt) {
 		return entry
 	}
@@ -120,17 +189,35 @@ func (m *tokenManager) cached(key string) *cachedToken {
 
 // resolve returns the authorization material for one configured key.
 func (m *tokenManager) resolve(ctx context.Context, key string) (*cachedToken, error) {
-	if entry := m.cached(key); entry != nil {
+	id := credentialID(key)
+
+	if entry := m.cached(id); entry != nil {
 		return entry, nil
+	}
+
+	// A caller whose own context is already done must not join the flight.
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
 	kind := resolveCredentialType(m.credType, key)
 
-	value, err, _ := m.flight.Do(key, func() (any, error) {
+	value, err, _ := m.flight.Do(id, func() (any, error) {
 		// Another caller may have filled the cache while this one waited.
-		if entry := m.cached(key); entry != nil {
+		if entry := m.cached(id); entry != nil {
 			return entry, nil
 		}
+
+		m.mu.Lock()
+		generation := m.gen[id]
+		m.mu.Unlock()
+
+		// The exchange is shared by every waiter, so it must not inherit the
+		// cancellation of whichever caller happened to start it: a client that
+		// disconnects mid-flight would otherwise fail every other waiter. It runs
+		// on its own deadline instead.
+		exchangeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), identityHTTPTimeout)
+		defer cancel()
 
 		var (
 			fresh *cachedToken
@@ -139,9 +226,9 @@ func (m *tokenManager) resolve(ctx context.Context, key string) (*cachedToken, e
 
 		switch kind {
 		case CredentialServiceAccount:
-			fresh, err = m.exchangeServiceAccount(ctx, key)
+			fresh, err = m.exchangeServiceAccount(exchangeCtx, key)
 		case CredentialPersonalAccessToken:
-			fresh, err = m.exchangePersonalToken(ctx, key)
+			fresh, err = m.exchangePersonalToken(exchangeCtx, key)
 		default:
 			return nil, fmt.Errorf("qoder: unsupported credential type %q", kind)
 		}
@@ -151,7 +238,11 @@ func (m *tokenManager) resolve(ctx context.Context, key string) (*cachedToken, e
 		}
 
 		m.mu.Lock()
-		m.cache[key] = fresh
+		// An invalidation that landed while this exchange was in flight means the
+		// credential was rejected; caching it would resurrect a revoked token.
+		if m.gen[id] == generation {
+			m.cache[id] = fresh
+		}
 		m.mu.Unlock()
 
 		return fresh, nil
@@ -168,15 +259,84 @@ func (m *tokenManager) resolve(ctx context.Context, key string) (*cachedToken, e
 	return token, nil
 }
 
-// invalidateAll drops every cached credential so the next request re-exchanges.
+// invalidate drops one cached credential so the next request re-exchanges it.
 //
-// It is deliberately not per key: the transformer does not retain which key a
-// failed request used, and re-exchanging is cheap compared with leaving a revoked
-// credential cached until it expires.
+// It is per credential on purpose: the upstream retires the previous job token
+// when it issues a new one, so evicting every key because one was rejected would
+// break the in-flight requests of the others.
+func (m *tokenManager) invalidate(id string) {
+	m.mu.Lock()
+	delete(m.cache, id)
+	m.gen[id]++
+	m.mu.Unlock()
+
+	// Waiters must not join an exchange that started before this invalidation.
+	m.flight.Forget(id)
+}
+
+// invalidateAll drops every cached credential.
+//
+// It is used only where the failing credential cannot be identified (an error
+// raised mid-stream), and it bumps every generation so no in-flight exchange
+// writes back a credential that was just rejected.
 func (m *tokenManager) invalidateAll() {
 	m.mu.Lock()
+
+	ids := make([]string, 0, len(m.cache)+len(m.gen))
+	for id := range m.cache {
+		ids = append(ids, id)
+	}
+
+	for id := range m.gen {
+		ids = append(ids, id)
+	}
+
 	clear(m.cache)
+
+	for _, id := range ids {
+		m.gen[id]++
+	}
+
 	m.mu.Unlock()
+
+	m.catalogMu.Lock()
+	clear(m.catalog)
+	m.catalogMu.Unlock()
+
+	for _, id := range ids {
+		m.flight.Forget(id)
+	}
+}
+
+// sharedManagers keeps one token manager per identity endpoint and credential
+// type for the whole process.
+//
+// Channels are rebuilt whenever any channel row changes, and a rebuild would
+// otherwise discard the cached credentials: with a personal access token that
+// means re-exchanging, which retires the job token the in-flight requests are
+// still using.
+var (
+	sharedManagersMu sync.Mutex
+	sharedManagers   = map[string]*tokenManager{}
+)
+
+func sharedTokenManager(identityURL string, credType CredentialType, client *httpclient.HttpClient) *tokenManager {
+	key := identityURL + "\x00" + string(credType)
+
+	sharedManagersMu.Lock()
+	defer sharedManagersMu.Unlock()
+
+	manager, ok := sharedManagers[key]
+	if !ok {
+		manager = newTokenManager(identityURL, credType, client)
+		sharedManagers[key] = manager
+
+		return manager
+	}
+
+	manager.setClient(client)
+
+	return manager
 }
 
 type serviceTokenResponse struct {
@@ -203,17 +363,17 @@ func (m *tokenManager) exchangeServiceAccount(ctx context.Context, key string) (
 		return nil, fmt.Errorf("qoder: failed to marshal service token request: %w", err)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, m.identityURL+"/api/v1/serviceToken/exchange", bytes.NewReader(body))
-	if err != nil {
-		return nil, fmt.Errorf("qoder: failed to build service token request: %w", err)
-	}
-
-	req.Header.Set("Authorization", "Bearer "+key)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
+	headers := make(http.Header)
+	headers.Set("Authorization", "Bearer "+key)
+	headers.Set("Content-Type", "application/json")
 
 	var parsed serviceTokenResponse
-	if err := m.doJSON(req, &parsed); err != nil {
+	if err := m.doJSON(ctx, &httpclient.Request{
+		Method:  http.MethodPost,
+		URL:     m.identityURL + "/api/v1/serviceToken/exchange",
+		Headers: headers,
+		Body:    body,
+	}, &parsed); err != nil {
 		return nil, err
 	}
 
@@ -254,16 +414,16 @@ func (m *tokenManager) exchangePersonalToken(ctx context.Context, key string) (*
 		return nil, fmt.Errorf("qoder: failed to marshal job token request: %w", err)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, m.identityURL+"/api/v1/jobToken/exchange", bytes.NewReader(body))
-	if err != nil {
-		return nil, fmt.Errorf("qoder: failed to build job token request: %w", err)
-	}
-
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
+	headers := make(http.Header)
+	headers.Set("Content-Type", "application/json")
 
 	var job jobTokenResponse
-	if err := m.doJSON(req, &job); err != nil {
+	if err := m.doJSON(ctx, &httpclient.Request{
+		Method:  http.MethodPost,
+		URL:     m.identityURL + "/api/v1/jobToken/exchange",
+		Headers: headers,
+		Body:    body,
+	}, &job); err != nil {
 		return nil, err
 	}
 
@@ -287,11 +447,16 @@ func (m *tokenManager) exchangePersonalToken(ctx context.Context, key string) (*
 	}
 
 	expiresAt := time.Now().Add(defaultJobTokenTTL)
-	if job.ExpiresAt != "" {
-		if parsed, parseErr := time.Parse(time.RFC3339, job.ExpiresAt); parseErr == nil {
+
+	switch {
+	case job.ExpiresAt != "":
+		parsed, parseErr := time.Parse(time.RFC3339, job.ExpiresAt)
+		if parseErr == nil {
 			expiresAt = parsed
+		} else {
+			expiresAt = time.Now().Add(conservativeTokenTTL)
 		}
-	} else if job.ExpiresIn != nil && *job.ExpiresIn > 0 {
+	case job.ExpiresIn != nil && *job.ExpiresIn > 0:
 		expiresAt = time.Now().Add(time.Duration(*job.ExpiresIn) * time.Second)
 	}
 
@@ -307,16 +472,15 @@ func (m *tokenManager) exchangePersonalToken(ctx context.Context, key string) (*
 }
 
 func (m *tokenManager) fetchUserInfo(ctx context.Context, jobToken string) (*userInfoResponse, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, m.identityURL+"/api/v1/userinfo", nil)
-	if err != nil {
-		return nil, fmt.Errorf("qoder: failed to build user info request: %w", err)
-	}
-
-	req.Header.Set("Authorization", "Bearer "+jobToken)
-	req.Header.Set("Accept", "application/json")
+	headers := make(http.Header)
+	headers.Set("Authorization", "Bearer "+jobToken)
 
 	var info userInfoResponse
-	if err := m.doJSON(req, &info); err != nil {
+	if err := m.doJSON(ctx, &httpclient.Request{
+		Method:  http.MethodGet,
+		URL:     m.identityURL + "/api/v1/userinfo",
+		Headers: headers,
+	}, &info); err != nil {
 		return nil, err
 	}
 
@@ -324,25 +488,24 @@ func (m *tokenManager) fetchUserInfo(ctx context.Context, jobToken string) (*use
 }
 
 // doJSON performs an identity request and decodes the JSON body, turning non-2xx into an error.
-func (m *tokenManager) doJSON(req *http.Request, out any) error {
-	resp, err := m.httpClient.Do(req)
+func (m *tokenManager) doJSON(ctx context.Context, req *httpclient.Request, out any) error {
+	resp, err := m.doer().Do(ctx, req)
 	if err != nil {
-		return fmt.Errorf("qoder: identity request to %s failed: %w", req.URL.Path, err)
-	}
-	defer resp.Body.Close()
+		var httpErr *httpclient.Error
+		if errors.As(err, &httpErr) {
+			return fmt.Errorf("qoder: identity request %s returned HTTP %d: %s",
+				req.URL, httpErr.StatusCode, truncateForError(httpErr.Body))
+		}
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxIdentityBodyBytes))
-	if err != nil {
-		return fmt.Errorf("qoder: failed to read identity response from %s: %w", req.URL.Path, err)
-	}
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("qoder: identity request %s returned HTTP %d: %s",
-			req.URL.Path, resp.StatusCode, truncateForError(raw))
+		return fmt.Errorf("qoder: identity request to %s failed: %w", req.URL, err)
 	}
 
-	if err := json.Unmarshal(raw, out); err != nil {
-		return fmt.Errorf("qoder: failed to decode identity response from %s: %w", req.URL.Path, err)
+	if len(resp.Body) > maxIdentityBodyBytes {
+		return fmt.Errorf("qoder: identity response from %s exceeded its size limit", req.URL)
+	}
+
+	if err := json.Unmarshal(resp.Body, out); err != nil {
+		return fmt.Errorf("qoder: failed to decode identity response from %s: %w", req.URL, err)
 	}
 
 	return nil

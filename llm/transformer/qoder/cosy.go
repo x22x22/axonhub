@@ -15,7 +15,9 @@ import (
 	"net/http"
 	"net/url"
 	"runtime"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // serverPublicKeyPEM is the RSA public key the Qoder gateway uses to unwrap the
@@ -93,6 +95,16 @@ func md5Hex(parts ...string) string {
 	h := md5.New() //nolint:gosec // protocol requirement.
 	for _, p := range parts {
 		_, _ = h.Write([]byte(p))
+	}
+
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// md5HexBytes is md5Hex over byte slices, so a large body is hashed in place.
+func md5HexBytes(parts ...[]byte) string {
+	h := md5.New() //nolint:gosec // protocol requirement.
+	for _, p := range parts {
+		_, _ = h.Write(p)
 	}
 
 	return hex.EncodeToString(h.Sum(nil))
@@ -204,7 +216,16 @@ func pkcs7Pad(data []byte, blockSize int) []byte {
 
 // buildCosyHeaders produces the COSY authentication headers for a PAT-backed request.
 // The returned headers already include Authorization and must not be overwritten.
-func buildCosyHeaders(body []byte, rawURL string, creds *patCredentials) (http.Header, error) {
+//
+// includeMachineHostname must be true only for the inference stream: the reference
+// client tags that one request with Cosy-Machinehostname and sends every other COSY
+// request (model list, metadata) without it.
+func buildCosyHeaders(
+	body []byte,
+	rawURL string,
+	creds *patCredentials,
+	includeMachineHostname bool,
+) (http.Header, error) {
 	if creds == nil || creds.UserID == "" {
 		return nil, fmt.Errorf("qoder: COSY signing requires a user id")
 	}
@@ -254,10 +275,18 @@ func buildCosyHeaders(body []byte, rawURL string, creds *patCredentials) (http.H
 	}
 
 	payloadB64 := base64.StdEncoding.EncodeToString(payloadJSON)
-	timestamp := fmt.Sprintf("%d", nowUnix())
+	timestamp := strconv.FormatInt(time.Now().Unix(), 10)
 	sigPath := signaturePath(rawURL)
 
-	signature := md5Hex(payloadB64, "\n", cosyKey, "\n", timestamp, "\n", string(body), "\n", sigPath)
+	// The body is hashed in place: converting it to a string first would copy the
+	// whole payload twice for a request that can carry a long conversation.
+	signature := md5HexBytes(
+		[]byte(payloadB64), []byte("\n"),
+		[]byte(cosyKey), []byte("\n"),
+		[]byte(timestamp), []byte("\n"),
+		body, []byte("\n"),
+		[]byte(sigPath),
+	)
 
 	machineID := deriveID(creds.UserID, cosyMachineSalt)
 
@@ -271,10 +300,13 @@ func buildCosyHeaders(body []byte, rawURL string, creds *patCredentials) (http.H
 	headers.Set("Cosy-Machinetoken", machineID)
 	headers.Set("Cosy-Machinetype", cosyMachineType)
 	headers.Set("Cosy-Machineos", machineOS())
-	headers.Set("Cosy-Machinehostname", deriveMachineHostname(creds.UserID))
+
+	if includeMachineHostname {
+		headers.Set("Cosy-Machinehostname", deriveMachineHostname(creds.UserID))
+	}
 	headers.Set("Cosy-Clienttype", cosyClientType)
 	headers.Set("Cosy-Clientip", cosyClientIP)
-	headers.Set("Cosy-Bodyhash", md5Hex(string(body)))
+	headers.Set("Cosy-Bodyhash", md5HexBytes(body))
 	headers.Set("Cosy-Bodylength", fmt.Sprintf("%d", len(body)))
 	headers.Set("Cosy-Sigpath", sigPath)
 	headers.Set("Cosy-Data-Policy", cosyDataPolicy)

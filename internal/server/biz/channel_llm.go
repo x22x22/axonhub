@@ -239,6 +239,8 @@ func (svc *ChannelService) buildChannelWithTransformer(c *ent.Channel) (*Channel
 			BaseURL:        c.BaseURL,
 			APIKeyProvider: getAPIKeyProvider(ch),
 			CredentialType: qoder.CredentialAuto,
+			// The token exchange and catalog discovery must honour the channel proxy.
+			HTTPClient: httpClient,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("failed to create outbound transformer: %w", err)

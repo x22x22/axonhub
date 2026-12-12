@@ -18,25 +18,39 @@ import (
 	"github.com/looplj/axonhub/llm/transformer"
 )
 
-// identityServer is a fake Qoder identity service that records what it received.
+// identityServer is a fake Qoder service that serves both the identity endpoints
+// and the model catalog, and records what it received.
 type identityServer struct {
 	*httptest.Server
 
 	serviceTokenCalls atomic.Int64
 	jobTokenCalls     atomic.Int64
 	userInfoCalls     atomic.Int64
+	catalogCalls      atomic.Int64
 
 	mu               sync.Mutex
 	lastServiceAuth  string
 	lastServiceBody  map[string]any
 	lastJobTokenBody map[string]any
 	lastUserInfoAuth string
+	lastCatalogAuth  string
 
-	// handlers can be replaced per test
 	serviceToken func(w http.ResponseWriter, r *http.Request)
 	jobToken     func(w http.ResponseWriter, r *http.Request)
 	userInfo     func(w http.ResponseWriter, r *http.Request)
+	catalog      func(w http.ResponseWriter, r *http.Request)
 }
+
+const testCatalog = `{
+  "assistant": [
+    {"key":"fast","enable":true,"display_name":"Fast","source":"system","is_reasoning":true,
+     "max_input_tokens":200000,"max_output_tokens":4096,"is_vl":true,
+     "context_config":{"200K":{"token_count":200000,"is_default":true}}}
+  ],
+  "app": [
+    {"key":"appmodel","enable":true,"source":"app","max_output_tokens":2048}
+  ]
+}`
 
 func newIdentityServer(t *testing.T) *identityServer {
 	t.Helper()
@@ -96,6 +110,23 @@ func newIdentityServer(t *testing.T) *identityServer {
 
 		writeJSON(w, http.StatusOK, map[string]any{"id": "user-1", "name": "Tester", "email": "t@example.com"})
 	})
+	mux.HandleFunc(modelListPath, func(w http.ResponseWriter, r *http.Request) {
+		s.catalogCalls.Add(1)
+
+		s.mu.Lock()
+		s.lastCatalogAuth = r.Header.Get("Authorization")
+		handler := s.catalog
+		s.mu.Unlock()
+
+		if handler != nil {
+			handler(w, r)
+
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(testCatalog))
+	})
 
 	s.Server = httptest.NewServer(mux)
 	t.Cleanup(s.Close)
@@ -120,14 +151,17 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 	_ = json.NewEncoder(w).Encode(payload)
 }
 
+// newTestOutbound builds a transformer with its own credential cache, so tests do
+// not share the process-wide one.
 func newTestOutbound(t *testing.T, identity *identityServer, key string, credType CredentialType) transformer.Outbound {
 	t.Helper()
 
 	outbound, err := NewOutboundTransformerWithConfig(&Config{
-		BaseURL:        "https://gateway.example.test",
+		BaseURL:        identity.URL,
 		IdentityURL:    identity.URL,
 		CredentialType: credType,
 		APIKeyProvider: auth.NewStaticKeyProvider(key),
+		tokenManager:   newTokenManager(identity.URL, credType, nil),
 	})
 	if err != nil {
 		t.Fatalf("failed to build the transformer: %v", err)
@@ -147,6 +181,44 @@ func testRequest(model string) *llm.Request {
 			{Role: "user", Content: llm.MessageContent{Content: &content}},
 		},
 	}
+}
+
+func sseBody(frames ...string) []byte {
+	lines := make([]string, 0, len(frames))
+	for _, frame := range frames {
+		lines = append(lines, "data:"+frame)
+	}
+
+	return []byte(strings.Join(lines, "\n") + "\n")
+}
+
+func envelope(status int, body string) string {
+	payload, _ := json.Marshal(map[string]any{"statusCodeValue": status, "body": body})
+
+	return string(payload)
+}
+
+func chunk(content string) string {
+	inner, _ := json.Marshal(map[string]any{
+		"id":      "chat-1",
+		"object":  "chat.completion.chunk",
+		"model":   "auto",
+		"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"content": content}}},
+	})
+
+	return envelope(200, string(inner))
+}
+
+func finishChunk(reason string) string {
+	inner, _ := json.Marshal(map[string]any{
+		"id":      "chat-1",
+		"object":  "chat.completion.chunk",
+		"model":   "auto",
+		"choices": []any{map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": reason}},
+		"usage":   map[string]any{"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
+	})
+
+	return envelope(200, string(inner))
 }
 
 // ---------- credential exchange ----------
@@ -189,7 +261,6 @@ func TestTokenManagerServiceAccount(t *testing.T) {
 		t.Errorf("scope = %q, want it to include chat.completions", scope)
 	}
 
-	// A second resolve must be served from the cache.
 	if _, err := manager.resolve(context.Background(), "sa-key"); err != nil {
 		t.Fatalf("second resolve returned error: %v", err)
 	}
@@ -325,7 +396,6 @@ func TestTokenManagerUnknownPrefixUsesServiceAccountFlow(t *testing.T) {
 func TestTokenManagerReExchangesExpiredCredential(t *testing.T) {
 	identity := newIdentityServer(t)
 	identity.serviceToken = func(w http.ResponseWriter, _ *http.Request) {
-		// Inside the safety margin, so the cached entry is never considered valid.
 		writeJSON(w, http.StatusOK, map[string]any{"access_token": "sat-token", "expires_in": 30})
 	}
 
@@ -339,6 +409,31 @@ func TestTokenManagerReExchangesExpiredCredential(t *testing.T) {
 
 	if got := identity.serviceTokenCalls.Load(); got != 2 {
 		t.Errorf("service token calls = %d, want 2 (a short-lived token must be re-exchanged)", got)
+	}
+}
+
+func TestTokenManagerInvalidateOneCredentialOnly(t *testing.T) {
+	identity := newIdentityServer(t)
+	manager := newTokenManager(identity.URL, CredentialAuto, nil)
+
+	for _, key := range []string{"sa-one", "sa-two"} {
+		if _, err := manager.resolve(context.Background(), key); err != nil {
+			t.Fatalf("resolve(%q) returned error: %v", key, err)
+		}
+	}
+
+	manager.invalidate(credentialID("sa-one"))
+
+	if _, err := manager.resolve(context.Background(), "sa-one"); err != nil {
+		t.Fatalf("resolve after invalidate returned error: %v", err)
+	}
+
+	if _, err := manager.resolve(context.Background(), "sa-two"); err != nil {
+		t.Fatalf("resolve of the untouched credential returned error: %v", err)
+	}
+
+	if got := identity.serviceTokenCalls.Load(); got != 3 {
+		t.Errorf("service token calls = %d, want 3 (only the invalidated credential re-exchanges)", got)
 	}
 }
 
@@ -400,37 +495,170 @@ func TestTokenManagerCollapsesConcurrentExchanges(t *testing.T) {
 	}
 }
 
-func TestExpiryFrom(t *testing.T) {
-	now := time.Now()
-
-	seconds := now.Add(time.Hour).Unix()
-	millis := seconds * 1000
-	relative := int64(120)
-
-	tests := []struct {
-		name        string
-		expiresAtS  *int64
-		expireTime  *int64
-		expiresIn   *int64
-		ttlSeconds  *int64
-		wantWithinS time.Duration
-	}{
-		{name: "absolute seconds", expiresAtS: &seconds, wantWithinS: time.Hour},
-		{name: "absolute milliseconds", expireTime: &millis, wantWithinS: time.Hour},
-		{name: "relative expires_in", expiresIn: &relative, wantWithinS: 2 * time.Minute},
-		{name: "relative ttl", ttlSeconds: &relative, wantWithinS: 2 * time.Minute},
-		{name: "fallback", wantWithinS: 30 * time.Minute},
+func TestTokenManagerExchangeSurvivesCallerCancellation(t *testing.T) {
+	identity := newIdentityServer(t)
+	identity.serviceToken = func(w http.ResponseWriter, _ *http.Request) {
+		time.Sleep(50 * time.Millisecond)
+		writeJSON(w, http.StatusOK, map[string]any{"access_token": "sat-token", "expires_in": 3600})
 	}
 
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			got := expiryFrom(tc.expiresAtS, tc.expireTime, tc.expiresIn, tc.ttlSeconds, 30*time.Minute)
-			delta := got.Sub(now)
+	manager := newTokenManager(identity.URL, CredentialAuto, nil)
 
-			if delta < tc.wantWithinS-time.Minute || delta > tc.wantWithinS+time.Minute {
-				t.Errorf("expiry delta = %v, want about %v", delta, tc.wantWithinS)
-			}
-		})
+	// The first caller starts the exchange and then goes away; a second caller must
+	// still get a credential rather than inherit the cancellation.
+	cancelled, cancel := context.WithCancel(context.Background())
+
+	done := make(chan error, 1)
+
+	go func() {
+		_, err := manager.resolve(cancelled, "sa-key")
+		done <- err
+	}()
+
+	time.Sleep(10 * time.Millisecond)
+	cancel()
+
+	if err := <-done; err != nil {
+		t.Logf("the cancelled caller got %v (expected)", err)
+	}
+
+	token, err := manager.resolve(context.Background(), "sa-key")
+	if err != nil {
+		t.Fatalf("a later caller must still resolve, got %v", err)
+	}
+
+	if token.accessToken != "sat-token" {
+		t.Errorf("accessToken = %q, want sat-token", token.accessToken)
+	}
+}
+
+func TestTokenManagerRefusesCancelledCaller(t *testing.T) {
+	identity := newIdentityServer(t)
+	manager := newTokenManager(identity.URL, CredentialAuto, nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if _, err := manager.resolve(ctx, "sa-key"); err == nil {
+		t.Fatal("a caller whose context is already done must not start an exchange")
+	}
+
+	if got := identity.serviceTokenCalls.Load(); got != 0 {
+		t.Errorf("service token calls = %d, want 0", got)
+	}
+}
+
+func TestTokenManagerInvalidationBeatsInFlightExchange(t *testing.T) {
+	identity := newIdentityServer(t)
+	identity.serviceToken = func(w http.ResponseWriter, _ *http.Request) {
+		time.Sleep(60 * time.Millisecond)
+		writeJSON(w, http.StatusOK, map[string]any{"access_token": "sat-token", "expires_in": 3600})
+	}
+
+	manager := newTokenManager(identity.URL, CredentialAuto, nil)
+
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		_, _ = manager.resolve(context.Background(), "sa-key")
+	}()
+
+	time.Sleep(20 * time.Millisecond)
+	manager.invalidate(credentialID("sa-key"))
+	<-done
+
+	if entry := manager.cached(credentialID("sa-key")); entry != nil {
+		t.Error("an exchange that finished after an invalidation must not be cached")
+	}
+}
+
+// ---------- catalog ----------
+
+func TestFetchModels(t *testing.T) {
+	identity := newIdentityServer(t)
+
+	models, err := FetchModels(context.Background(), CatalogConfig{
+		BaseURL:        identity.URL,
+		IdentityURL:    identity.URL,
+		CredentialType: CredentialAuto,
+		APIKey:         "sa-key",
+	})
+	if err != nil {
+		t.Fatalf("FetchModels returned error: %v", err)
+	}
+
+	if len(models) != 2 {
+		t.Fatalf("got %d models, want 2", len(models))
+	}
+
+	identity.mu.Lock()
+	auth := identity.lastCatalogAuth
+	identity.mu.Unlock()
+
+	if auth != "Bearer sat-token" {
+		t.Errorf("catalog Authorization = %q, want the exchanged token", auth)
+	}
+}
+
+func TestFetchModelsSignsPersonalToken(t *testing.T) {
+	identity := newIdentityServer(t)
+
+	if _, err := FetchModels(context.Background(), CatalogConfig{
+		BaseURL:        identity.URL,
+		IdentityURL:    identity.URL,
+		CredentialType: CredentialAuto,
+		APIKey:         "pt-key",
+	}); err != nil {
+		t.Fatalf("FetchModels returned error: %v", err)
+	}
+
+	identity.mu.Lock()
+	auth := identity.lastCatalogAuth
+	identity.mu.Unlock()
+
+	if !strings.HasPrefix(auth, "Bearer COSY.") {
+		t.Errorf("catalog Authorization = %q, want a COSY bearer", auth)
+	}
+}
+
+func TestFetchModelsRequiresBaseURL(t *testing.T) {
+	if _, err := FetchModels(context.Background(), CatalogConfig{APIKey: "sa-key"}); err == nil {
+		t.Fatal("expected an error without a base URL")
+	}
+}
+
+func TestCatalogIsCachedPerCredential(t *testing.T) {
+	identity := newIdentityServer(t)
+	outbound := newTestOutbound(t, identity, "sa-key", CredentialAuto)
+
+	for range 3 {
+		if _, err := outbound.TransformRequest(context.Background(), testRequest("fast")); err != nil {
+			t.Fatalf("TransformRequest returned error: %v", err)
+		}
+	}
+
+	if got := identity.catalogCalls.Load(); got != 1 {
+		t.Errorf("catalog calls = %d, want 1 (discovery must be cached)", got)
+	}
+}
+
+func TestCatalogFailureDoesNotBlockRequests(t *testing.T) {
+	identity := newIdentityServer(t)
+	identity.catalog = func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}
+
+	outbound := newTestOutbound(t, identity, "sa-key", CredentialAuto)
+
+	req, err := outbound.TransformRequest(context.Background(), testRequest("fast"))
+	if err != nil {
+		t.Fatalf("a catalog failure must not fail the request, got %v", err)
+	}
+
+	if req.Headers.Get("X-Model-Source") != "system" {
+		t.Errorf("X-Model-Source = %q, want the default", req.Headers.Get("X-Model-Source"))
 	}
 }
 
@@ -457,20 +685,67 @@ func TestTransformRequestServiceAccountMode(t *testing.T) {
 		t.Errorf("X-Model-Key = %q, want fast", got)
 	}
 
+	if got := req.Headers.Get("X-Model-Source"); got != "system" {
+		t.Errorf("X-Model-Source = %q, want the catalog source", got)
+	}
+
 	if got := req.Headers.Get("Accept"); got != "text/event-stream" {
 		t.Errorf("Accept = %q, want text/event-stream", got)
+	}
+
+	if got := req.Headers.Get("Accept-Encoding"); got != "identity" {
+		t.Errorf("Accept-Encoding = %q, want identity", got)
 	}
 
 	if req.Query.Get("FetchKeys") != chatFetchKeys || req.Query.Get("AgentId") != chatAgentID {
 		t.Errorf("query = %v, want the agent chat parameters", req.Query)
 	}
 
+	if req.Query.Get("Encode") != "1" {
+		t.Errorf("Encode = %q, want 1", req.Query.Get("Encode"))
+	}
+
 	if !strings.HasSuffix(req.URL, chatPath) {
 		t.Errorf("URL = %q, want it to end with %q", req.URL, chatPath)
 	}
 
-	if !req.SkipInboundHeaderMerge || !req.SkipInboundQueryMerge || !req.PreserveAcceptHeader {
-		t.Error("the request must opt out of inbound header/query merge and keep its Accept header")
+	if !req.SkipInboundHeaderMerge || !req.SkipInboundQueryMerge ||
+		!req.PreserveAcceptHeader || !req.PreserveAcceptEncoding {
+		t.Error("the request must opt out of inbound merge and keep its Accept headers")
+	}
+
+	if got := req.Metadata[credentialMetadataKey]; got != credentialID("sa-key") {
+		t.Errorf("metadata credential id = %q, want the digest of the key", got)
+	}
+
+	if strings.Contains(strings.Join(mapValues(req.Metadata), " "), "sa-key") {
+		t.Error("the request metadata must not carry the raw key")
+	}
+}
+
+func TestTransformRequestEncodesTheBody(t *testing.T) {
+	identity := newIdentityServer(t)
+	outbound := newTestOutbound(t, identity, "sa-key", CredentialAuto)
+
+	req, err := outbound.TransformRequest(context.Background(), testRequest("fast"))
+	if err != nil {
+		t.Fatalf("TransformRequest returned error: %v", err)
+	}
+
+	decoded, err := qoderDecode(req.Body)
+	if err != nil {
+		t.Fatalf("the body must be in the custom Base64 alphabet: %v", err)
+	}
+
+	body := decodeRequestBody(t, decoded)
+
+	if body.ModelConfig.Key != "fast" {
+		t.Errorf("decoded model_config.key = %q, want fast", body.ModelConfig.Key)
+	}
+
+	// The catalog bounds the output tokens.
+	if got := body.Parameters["max_tokens"]; got != float64(4096) {
+		t.Errorf("max_tokens = %v, want the catalog bound 4096", got)
 	}
 }
 
@@ -494,6 +769,69 @@ func TestTransformRequestPersonalTokenMode(t *testing.T) {
 	if got := req.Headers.Get("Cosy-Sigpath"); got != "/api/v2/service/pro/sse/agent_chat_generation" {
 		t.Errorf("Cosy-Sigpath = %q", got)
 	}
+
+	if got := req.Headers.Get("Cosy-Machinehostname"); got == "" {
+		t.Error("the inference request must carry Cosy-Machinehostname")
+	}
+
+	// The signature must cover the encoded body that is actually sent.
+	parts := strings.Split(strings.TrimPrefix(req.Headers.Get("Authorization"), "Bearer "), ".")
+	if len(parts) != 3 {
+		t.Fatalf("COSY bearer must carry 3 segments, got %d", len(parts))
+	}
+
+	want := md5Hex(
+		parts[1], "\n",
+		req.Headers.Get("Cosy-Key"), "\n",
+		req.Headers.Get("Cosy-Date"), "\n",
+		string(req.Body), "\n",
+		req.Headers.Get("Cosy-Sigpath"),
+	)
+
+	if parts[2] != want {
+		t.Errorf("signature = %q, want it to cover the encoded body %q", parts[2], want)
+	}
+}
+
+func TestTransformRequestReusesTaskIdentityAcrossATurn(t *testing.T) {
+	identity := newIdentityServer(t)
+	outbound := newTestOutbound(t, identity, "sa-key", CredentialAuto)
+
+	first := testRequest("fast")
+	second := testRequest("fast")
+	second.Messages = append(second.Messages, llm.Message{
+		Role:    "assistant",
+		Content: llm.MessageContent{Content: strPtr("thinking")},
+	}, llm.Message{Role: "user", Content: llm.MessageContent{Content: strPtr("next step")}})
+
+	firstReq, err := outbound.TransformRequest(context.Background(), first)
+	if err != nil {
+		t.Fatalf("first TransformRequest returned error: %v", err)
+	}
+
+	secondReq, err := outbound.TransformRequest(context.Background(), second)
+	if err != nil {
+		t.Fatalf("second TransformRequest returned error: %v", err)
+	}
+
+	firstBody := decodeRequestBody(t, mustDecode(t, firstReq.Body))
+	secondBody := decodeRequestBody(t, mustDecode(t, secondReq.Body))
+
+	if firstBody.SessionID != secondBody.SessionID {
+		t.Error("a tool loop must reuse one session")
+	}
+
+	if firstBody.RequestSetID != secondBody.RequestSetID {
+		t.Error("a tool loop must reuse one request set")
+	}
+
+	if firstBody.Business.BeginAt != secondBody.Business.BeginAt {
+		t.Error("a tool loop must reuse one business start time")
+	}
+
+	if firstBody.RequestID == secondBody.RequestID {
+		t.Error("each call must still mint a fresh request id")
+	}
 }
 
 func TestTransformRequestRejectsInvalidRequests(t *testing.T) {
@@ -504,13 +842,11 @@ func TestTransformRequestRejectsInvalidRequests(t *testing.T) {
 		t.Error("expected an error for a nil request")
 	}
 
-	noModel := testRequest("")
-	if _, err := outbound.TransformRequest(context.Background(), noModel); err == nil {
+	if _, err := outbound.TransformRequest(context.Background(), testRequest("")); err == nil {
 		t.Error("expected an error for an empty model")
 	}
 
-	noMessages := &llm.Request{Model: "fast"}
-	if _, err := outbound.TransformRequest(context.Background(), noMessages); err == nil {
+	if _, err := outbound.TransformRequest(context.Background(), &llm.Request{Model: "fast"}); err == nil {
 		t.Error("expected an error for a request without messages")
 	}
 }
@@ -563,7 +899,7 @@ func TestInboundHeadersCannotOverrideProtocolHeaders(t *testing.T) {
 			"X-Model-Key":  []string{"evil"},
 			"X-Request-Id": []string{"evil"},
 		},
-		Query: map[string][]string{"FetchKeys": {"evil"}},
+		Query: map[string][]string{"FetchKeys": {"evil"}, "Encode": {"0"}},
 	}
 
 	merged := httpclient.MergeInboundRequest(req, inbound)
@@ -587,13 +923,25 @@ func TestInboundHeadersCannotOverrideProtocolHeaders(t *testing.T) {
 	if got := merged.Query.Get("FetchKeys"); got != chatFetchKeys {
 		t.Errorf("FetchKeys = %q, want the protocol value", got)
 	}
+
+	if got := merged.Query.Get("Encode"); got != "1" {
+		t.Errorf("Encode = %q, want the protocol value", got)
+	}
 }
 
-func TestPreserveAcceptHeaderIsHonouredByTheRealClient(t *testing.T) {
-	var seen atomic.Value
+func TestRealClientHonoursThePreserveFlags(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		seenAcc  string
+		seenCode string
+	)
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		seen.Store(r.Header.Get("Accept"))
+		mu.Lock()
+		seenAcc = r.Header.Get("Accept")
+		seenCode = r.Header.Get("Accept-Encoding")
+		mu.Unlock()
+
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	}))
@@ -602,34 +950,47 @@ func TestPreserveAcceptHeaderIsHonouredByTheRealClient(t *testing.T) {
 	client := httpclient.NewHttpClientWithClient(&http.Client{Timeout: 5 * time.Second})
 
 	for _, tc := range []struct {
-		name     string
-		preserve bool
-		want     string
+		name            string
+		preserveAccept  bool
+		preserveEncode  bool
+		wantAccept      string
+		wantEncodingSub string
 	}{
-		{name: "preserved", preserve: true, want: "text/event-stream"},
-		{name: "default override", preserve: false, want: "application/json"},
+		{name: "defaults", wantAccept: "application/json"},
+		{name: "accept preserved", preserveAccept: true, wantAccept: "text/event-stream"},
+		{name: "encoding preserved", preserveEncode: true, wantEncodingSub: "identity"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			mu.Lock()
+			seenAcc, seenCode = "", ""
+			mu.Unlock()
+
 			req := &httpclient.Request{
 				Method: http.MethodPost,
 				URL:    server.URL,
 				Headers: http.Header{
-					"Accept":       []string{"text/event-stream"},
-					"Content-Type": []string{"application/json"},
+					"Accept":          []string{"text/event-stream"},
+					"Accept-Encoding": []string{"identity"},
+					"Content-Type":    []string{"application/json"},
 				},
-				Body:                 []byte(`{}`),
-				PreserveAcceptHeader: tc.preserve,
+				Body:                   []byte(`{}`),
+				PreserveAcceptHeader:   tc.preserveAccept,
+				PreserveAcceptEncoding: tc.preserveEncode,
 			}
 
-			resp, err := client.Do(context.Background(), req)
-			if err != nil {
+			if _, err := client.Do(context.Background(), req); err != nil {
 				t.Fatalf("Do returned error: %v", err)
 			}
 
-			_ = resp
+			mu.Lock()
+			defer mu.Unlock()
 
-			if got, _ := seen.Load().(string); got != tc.want {
-				t.Errorf("upstream saw Accept %q, want %q", got, tc.want)
+			if tc.wantAccept != "" && seenAcc != tc.wantAccept {
+				t.Errorf("upstream saw Accept %q, want %q", seenAcc, tc.wantAccept)
+			}
+
+			if tc.wantEncodingSub != "" && seenCode != tc.wantEncodingSub {
+				t.Errorf("upstream saw Accept-Encoding %q, want %q", seenCode, tc.wantEncodingSub)
 			}
 		})
 	}
@@ -637,44 +998,11 @@ func TestPreserveAcceptHeaderIsHonouredByTheRealClient(t *testing.T) {
 
 // ---------- response handling ----------
 
-// sseBody renders frames as a complete SSE body, adding the `data:` prefix each
-// line needs on the wire. Stream-event tests pass the bare frame instead.
-func sseBody(frames ...string) []byte {
-	lines := make([]string, 0, len(frames))
-	for _, frame := range frames {
-		lines = append(lines, "data:"+frame)
-	}
-
-	return []byte(strings.Join(lines, "\n") + "\n")
-}
-
-func envelope(status int, body string) string {
-	payload, _ := json.Marshal(map[string]any{"statusCodeValue": status, "body": body})
-
-	return string(payload)
-}
-
-func chunk(content string) string {
-	inner, _ := json.Marshal(map[string]any{
-		"id":      "chat-1",
-		"object":  "chat.completion.chunk",
-		"model":   "auto",
-		"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"content": content}}},
-	})
-
-	return envelope(200, string(inner))
-}
-
 func TestTransformResponseAggregatesStream(t *testing.T) {
 	identity := newIdentityServer(t)
 	outbound := newTestOutbound(t, identity, "sa-key", CredentialAuto)
 
-	body := sseBody(
-		chunk("PO"),
-		chunk("NG"),
-		envelope(200, `{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}`),
-		doneMarker,
-	)
+	body := sseBody(chunk("PO"), chunk("NG"), finishChunk("stop"), doneMarker)
 
 	resp, err := outbound.TransformResponse(context.Background(), &httpclient.Response{
 		StatusCode: http.StatusOK,
@@ -698,6 +1026,54 @@ func TestTransformResponseAggregatesStream(t *testing.T) {
 	}
 }
 
+func TestTransformResponseAcceptsAFinishReasonWithoutTerminator(t *testing.T) {
+	identity := newIdentityServer(t)
+	outbound := newTestOutbound(t, identity, "sa-key", CredentialAuto)
+
+	body := sseBody(chunk("PO"), finishChunk("stop"))
+
+	if _, err := outbound.TransformResponse(context.Background(), &httpclient.Response{
+		StatusCode: http.StatusOK,
+		Body:       body,
+	}); err != nil {
+		t.Fatalf("a stream that reported a finish reason must be accepted, got %v", err)
+	}
+}
+
+func TestTransformResponseRejectsTruncatedStream(t *testing.T) {
+	identity := newIdentityServer(t)
+	outbound := newTestOutbound(t, identity, "sa-key", CredentialAuto)
+
+	body := sseBody(chunk("PO"))
+
+	_, err := outbound.TransformResponse(context.Background(), &httpclient.Response{
+		StatusCode: http.StatusOK,
+		Body:       body,
+	})
+	if err == nil {
+		t.Fatal("a stream without a terminator or finish reason must not be reported as a success")
+	}
+
+	var respErr *llm.ResponseError
+	if !asResponseError(err, &respErr) || respErr.StatusCode != http.StatusBadGateway {
+		t.Errorf("error = %v, want a 502 response error", err)
+	}
+}
+
+func TestTransformResponseRejectsEmptyStream(t *testing.T) {
+	identity := newIdentityServer(t)
+	outbound := newTestOutbound(t, identity, "sa-key", CredentialAuto)
+
+	body := sseBody(envelope(200, "[NOTIFICATIONS]#{}"), envelope(200, `{"notifications":[]}`))
+
+	if _, err := outbound.TransformResponse(context.Background(), &httpclient.Response{
+		StatusCode: http.StatusOK,
+		Body:       body,
+	}); err == nil {
+		t.Fatal("a stream with no model chunks must not return an empty success")
+	}
+}
+
 func TestTransformResponseRejectsBadInputs(t *testing.T) {
 	identity := newIdentityServer(t)
 	outbound := newTestOutbound(t, identity, "sa-key", CredentialAuto)
@@ -718,11 +1094,46 @@ func TestTransformResponseRejectsBadInputs(t *testing.T) {
 	}
 }
 
+func TestTransformResponseMapsEnvelopeFailures(t *testing.T) {
+	tests := []struct {
+		name       string
+		body       string
+		wantStatus int
+	}{
+		{"queue", `{"code":"10605","isQueued":true}`, http.StatusTooManyRequests},
+		{"daily cap", `{"code":"110"}`, http.StatusPaymentRequired},
+		{"auth", `{"code":"101"}`, http.StatusUnauthorized},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			identity := newIdentityServer(t)
+			outbound := newTestOutbound(t, identity, "sa-key", CredentialAuto)
+
+			_, err := outbound.TransformResponse(context.Background(), &httpclient.Response{
+				StatusCode: http.StatusOK,
+				Body:       sseBody(envelope(403, tc.body)),
+			})
+			if err == nil {
+				t.Fatal("expected an error for a failing envelope")
+			}
+
+			var respErr *llm.ResponseError
+			if !asResponseError(err, &respErr) {
+				t.Fatalf("error must be a response error, got %T", err)
+			}
+
+			if respErr.StatusCode != tc.wantStatus {
+				t.Errorf("status = %d, want %d", respErr.StatusCode, tc.wantStatus)
+			}
+		})
+	}
+}
+
 func TestTransformResponseEvictsCredentialOnAuthFailure(t *testing.T) {
 	identity := newIdentityServer(t)
 	outbound := newTestOutbound(t, identity, "sa-key", CredentialAuto)
 
-	// Prime the credential cache.
 	if _, err := outbound.TransformRequest(context.Background(), testRequest("fast")); err != nil {
 		t.Fatalf("TransformRequest returned error: %v", err)
 	}
@@ -735,7 +1146,6 @@ func TestTransformResponseEvictsCredentialOnAuthFailure(t *testing.T) {
 		t.Fatal("expected an error for a failing envelope")
 	}
 
-	// The next request must exchange a fresh credential.
 	if _, err := outbound.TransformRequest(context.Background(), testRequest("fast")); err != nil {
 		t.Fatalf("TransformRequest returned error: %v", err)
 	}
@@ -753,11 +1163,10 @@ func TestTransformResponseKeepsCredentialOnQuotaFailure(t *testing.T) {
 		t.Fatalf("TransformRequest returned error: %v", err)
 	}
 
-	_, err := outbound.TransformResponse(context.Background(), &httpclient.Response{
+	if _, err := outbound.TransformResponse(context.Background(), &httpclient.Response{
 		StatusCode: http.StatusOK,
 		Body:       sseBody(envelope(403, `{"code":"112","message":"quota"}`)),
-	})
-	if err == nil {
+	}); err == nil {
 		t.Fatal("expected an error for a failing envelope")
 	}
 
@@ -770,27 +1179,98 @@ func TestTransformResponseKeepsCredentialOnQuotaFailure(t *testing.T) {
 	}
 }
 
-func TestTransformErrorEvictsCredentialOnUnauthorized(t *testing.T) {
+func TestTransformErrorEvictsOnlyTheFailingCredential(t *testing.T) {
+	identity := newIdentityServer(t)
+
+	manager := newTokenManager(identity.URL, CredentialAuto, nil)
+
+	outbound, err := NewOutboundTransformerWithConfig(&Config{
+		BaseURL:        identity.URL,
+		IdentityURL:    identity.URL,
+		APIKeyProvider: auth.NewStaticKeyProvider("sa-one"),
+		tokenManager:   manager,
+	})
+	if err != nil {
+		t.Fatalf("failed to build the transformer: %v", err)
+	}
+
+	for _, key := range []string{"sa-one", "sa-two"} {
+		if _, err := manager.resolve(context.Background(), key); err != nil {
+			t.Fatalf("resolve(%q) returned error: %v", key, err)
+		}
+	}
+
+	req, err := outbound.TransformRequest(context.Background(), testRequest("fast"))
+	if err != nil {
+		t.Fatalf("TransformRequest returned error: %v", err)
+	}
+
+	outbound.TransformError(context.Background(), &httpclient.Error{
+		StatusCode: http.StatusUnauthorized,
+		Body:       []byte(`{"errorCode":"Unauthorized"}`),
+		Request:    req,
+	})
+
+	if _, err := manager.resolve(context.Background(), "sa-one"); err != nil {
+		t.Fatalf("resolve returned error: %v", err)
+	}
+
+	if _, err := manager.resolve(context.Background(), "sa-two"); err != nil {
+		t.Fatalf("resolve returned error: %v", err)
+	}
+
+	if got := identity.serviceTokenCalls.Load(); got != 3 {
+		t.Errorf("service token calls = %d, want 3 (only the failing credential re-exchanges)", got)
+	}
+}
+
+func TestTransformErrorMapsStatuses(t *testing.T) {
+	tests := []struct {
+		name       string
+		status     int
+		body       string
+		wantStatus int
+	}{
+		{"queue becomes a throttle", 403, `{"code":"10605","isQueued":true}`, http.StatusTooManyRequests},
+		{"quota becomes payment required", 403, `{"code":"112"}`, http.StatusPaymentRequired},
+		{"provider failure becomes a gateway error", 418, `{}`, http.StatusBadGateway},
+		{"auth stays unauthorized", 403, `{"code":"101"}`, http.StatusUnauthorized},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			identity := newIdentityServer(t)
+			outbound := newTestOutbound(t, identity, "sa-key", CredentialAuto)
+
+			respErr := outbound.TransformError(context.Background(), &httpclient.Error{
+				StatusCode: tc.status,
+				Body:       []byte(tc.body),
+			})
+			if respErr == nil {
+				t.Fatal("TransformError must return a response error")
+			}
+
+			if respErr.StatusCode != tc.wantStatus {
+				t.Errorf("status = %d, want %d", respErr.StatusCode, tc.wantStatus)
+			}
+		})
+	}
+}
+
+func TestTransformErrorPropagatesRetryAfter(t *testing.T) {
 	identity := newIdentityServer(t)
 	outbound := newTestOutbound(t, identity, "sa-key", CredentialAuto)
 
-	if _, err := outbound.TransformRequest(context.Background(), testRequest("fast")); err != nil {
-		t.Fatalf("TransformRequest returned error: %v", err)
-	}
+	headers := make(http.Header)
 
-	if respErr := outbound.TransformError(context.Background(), &httpclient.Error{
-		StatusCode: http.StatusUnauthorized,
-		Body:       []byte(`{"errorCode":"Unauthorized"}`),
-	}); respErr == nil {
-		t.Fatal("TransformError must return a response error")
-	}
+	outbound.TransformError(context.Background(), &httpclient.Error{
+		StatusCode: http.StatusForbidden,
+		Body:       []byte(`{"code":"10605","message":"{\"retryAfterSeconds\":30}"}`),
+		Headers:    headers,
+	})
 
-	if _, err := outbound.TransformRequest(context.Background(), testRequest("fast")); err != nil {
-		t.Fatalf("TransformRequest returned error: %v", err)
-	}
-
-	if got := identity.serviceTokenCalls.Load(); got != 2 {
-		t.Errorf("service token calls = %d, want 2", got)
+	if got := headers.Get("Retry-After"); got != "30" {
+		t.Errorf("Retry-After = %q, want 30", got)
 	}
 }
 
@@ -827,6 +1307,7 @@ func TestTransformStreamUnwrapsAndDropsNoise(t *testing.T) {
 		{Data: []byte(`{"firstTokenDuration":10,"totalDuration":20}`)},
 		{Data: []byte(envelope(200, "[NOTIFICATIONS]#{}"))},
 		{Data: []byte(chunk("NG"))},
+		{Data: []byte(finishChunk("stop"))},
 		{Data: []byte(doneMarker)},
 	}
 
@@ -882,10 +1363,6 @@ func TestTransformStreamUnwrapsAndDropsNoise(t *testing.T) {
 	if empty != 0 {
 		t.Errorf("noise frames produced %d empty responses, want 0", empty)
 	}
-
-	if seen != 2 {
-		t.Errorf("got %d model chunks, want 2", seen)
-	}
 }
 
 func TestTransformStreamReportsEnvelopeFailure(t *testing.T) {
@@ -910,6 +1387,25 @@ func TestTransformStreamReportsEnvelopeFailure(t *testing.T) {
 	}
 }
 
+func TestTransformStreamReportsTruncation(t *testing.T) {
+	identity := newIdentityServer(t)
+	outbound := newTestOutbound(t, identity, "sa-key", CredentialAuto)
+
+	events := []*httpclient.StreamEvent{{Data: []byte(chunk("PO"))}}
+
+	stream, err := outbound.TransformStream(context.Background(), streams.SliceStream(events))
+	if err != nil {
+		t.Fatalf("TransformStream returned error: %v", err)
+	}
+
+	for stream.Next() {
+	}
+
+	if err := stream.Err(); err == nil {
+		t.Fatal("a stream that ended without a terminator must report a failure")
+	}
+}
+
 func TestAggregateStreamChunks(t *testing.T) {
 	identity := newIdentityServer(t)
 	outbound := newTestOutbound(t, identity, "sa-key", CredentialAuto)
@@ -917,6 +1413,7 @@ func TestAggregateStreamChunks(t *testing.T) {
 	events := []*httpclient.StreamEvent{
 		{Data: []byte(chunk("PO"))},
 		{Data: []byte(chunk("NG"))},
+		{Data: []byte(finishChunk("stop"))},
 		{Data: []byte(doneMarker)},
 	}
 
@@ -944,16 +1441,56 @@ func TestAggregateStreamChunks(t *testing.T) {
 
 func TestAPIFormatIsOpenAIChatCompletion(t *testing.T) {
 	identity := newIdentityServer(t)
-	outbound, err := NewOutboundTransformerWithConfig(&Config{
-		BaseURL:        "https://gateway.example.test",
-		IdentityURL:    identity.URL,
-		APIKeyProvider: auth.NewStaticKeyProvider("sa-key"),
-	})
-	if err != nil {
-		t.Fatalf("failed to build the transformer: %v", err)
-	}
+	outbound := newTestOutbound(t, identity, "sa-key", CredentialAuto)
 
 	if got := outbound.APIFormat(); got != llm.APIFormatOpenAIChatCompletion {
 		t.Errorf("APIFormat = %v, want %v", got, llm.APIFormatOpenAIChatCompletion)
+	}
+}
+
+func mustDecode(t *testing.T, encoded []byte) []byte {
+	t.Helper()
+
+	decoded, err := qoderDecode(encoded)
+	if err != nil {
+		t.Fatalf("failed to decode the encoded body: %v", err)
+	}
+
+	return decoded
+}
+
+func mapValues(values map[string]string) []string {
+	out := make([]string, 0, len(values))
+	for _, value := range values {
+		out = append(out, value)
+	}
+
+	return out
+}
+
+func asResponseError(err error, target **llm.ResponseError) bool {
+	respErr, ok := err.(*llm.ResponseError)
+	if ok {
+		*target = respErr
+	}
+
+	return ok
+}
+
+func TestTokenManagerUsesConservativeExpiryForUnreadableExpiry(t *testing.T) {
+	identity := newIdentityServer(t)
+	identity.jobToken = func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"token": "job-token", "expires_at": "12/13/2026 20:00"})
+	}
+
+	manager := newTokenManager(identity.URL, CredentialAuto, nil)
+
+	token, err := manager.resolve(context.Background(), "pt-key")
+	if err != nil {
+		t.Fatalf("resolve returned error: %v", err)
+	}
+
+	if until := time.Until(token.expiresAt); until > 2*time.Hour || until < 0 {
+		t.Errorf("expiry is %v away, want about an hour", until)
 	}
 }

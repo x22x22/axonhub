@@ -5,9 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
+
+	"github.com/tidwall/gjson"
 
 	"github.com/looplj/axonhub/llm"
 	"github.com/looplj/axonhub/llm/auth"
@@ -31,6 +35,16 @@ type Config struct {
 
 	// APIKeyProvider provides the configured service account keys or personal access tokens.
 	APIKeyProvider auth.APIKeyProvider `json:"-"`
+
+	// HTTPClient performs the identity and inference calls. When nil the shared
+	// default client is used; a channel passes its own so the configured proxy and
+	// TLS settings apply to the token exchange too.
+	HTTPClient *httpclient.HttpClient `json:"-"`
+
+	// tokenManager overrides the process-wide credential cache. Tests use it for
+	// isolation; production relies on the shared one so a channel rebuild does not
+	// discard credentials the in-flight requests are still using.
+	tokenManager *tokenManager
 }
 
 // OutboundTransformer talks to the Qoder agent_chat_generation SSE route.
@@ -44,6 +58,7 @@ type OutboundTransformer struct {
 	config  *Config
 	baseURL string
 	tokens  *tokenManager
+	tasks   *taskRegistry
 }
 
 // NewOutboundTransformer creates a Qoder outbound transformer with legacy parameters.
@@ -89,11 +104,17 @@ func NewOutboundTransformerWithConfig(config *Config) (transformer.Outbound, err
 		return nil, fmt.Errorf("invalid Qoder transformer configuration: %w", err)
 	}
 
+	manager := config.tokenManager
+	if manager == nil {
+		manager = sharedTokenManager(identityURL, credType, config.HTTPClient)
+	}
+
 	return &OutboundTransformer{
 		Outbound: inner,
 		config:   config,
 		baseURL:  baseURL,
-		tokens:   newTokenManager(identityURL, credType, nil),
+		tokens:   manager,
+		tasks:    newTaskRegistry(),
 	}, nil
 }
 
@@ -110,11 +131,24 @@ func DeriveIdentityURL(baseURL string) string {
 	}
 
 	host := parsed.Hostname()
+
+	var identityHost string
+
 	switch {
 	case host == "gateway.qoder.com.cn", strings.HasSuffix(host, ".qoder.com.cn"), strings.HasSuffix(host, ".qoder.cn"):
-		parsed.Host = "openapi.qoder.com.cn"
+		identityHost = "openapi.qoder.com.cn"
 	case host == "api3.qoder.sh", host == "api.qoder.sh", strings.HasSuffix(host, ".qoder.sh"):
-		parsed.Host = "openapi.qoder.sh"
+		identityHost = "openapi.qoder.sh"
+	}
+
+	if identityHost != "" {
+		// An explicit port usually means a reverse proxy in front of the gateway,
+		// and the identity service is then reachable on the same port.
+		if port := parsed.Port(); port != "" {
+			identityHost = net.JoinHostPort(identityHost, port)
+		}
+
+		parsed.Host = identityHost
 	}
 
 	parsed.Path = ""
@@ -145,19 +179,34 @@ func (t *OutboundTransformer) TransformRequest(ctx context.Context, llmReq *llm.
 
 	oaiReq := openai.RequestFromLLM(llmReq)
 
-	body, err := buildRequestBody(oaiReq)
-	if err != nil {
-		return nil, err
-	}
-
 	key := t.config.APIKeyProvider.Get(ctx)
+	credentialID := credentialID(key)
 
 	credential, err := t.tokens.resolve(ctx, key)
 	if err != nil {
 		return nil, err
 	}
 
+	// The catalog is best effort: a request must still go out when discovery fails.
+	model := t.tokens.model(ctx, key, t.baseURL, llmReq.Model)
+
+	task := t.tasks.resolve(credentialID, llmReq.Model, openingUserText(oaiReq))
+
+	body, err := buildRequestBody(oaiReq, model, task)
+	if err != nil {
+		return nil, err
+	}
+
+	// The gateway's Encode=1 route expects the whole body in Qoder's custom Base64,
+	// and the COSY signature covers the encoded bytes.
+	encodedBody := qoderEncode(body)
+
 	requestURL := t.baseURL + chatPath
+
+	modelSource := "system"
+	if model != nil && model.Source != "" {
+		modelSource = model.Source
+	}
 
 	headers := make(http.Header)
 	headers.Set("Content-Type", "application/json")
@@ -165,10 +214,10 @@ func (t *OutboundTransformer) TransformRequest(ctx context.Context, llmReq *llm.
 	headers.Set("Cache-Control", "no-cache")
 	headers.Set("Accept-Encoding", "identity")
 	headers.Set("X-Model-Key", llmReq.Model)
-	headers.Set("X-Model-Source", "system")
+	headers.Set("X-Model-Source", modelSource)
 
 	if credential.pat != nil {
-		cosyHeaders, signErr := buildCosyHeaders(body, requestURL, credential.pat)
+		cosyHeaders, signErr := buildCosyHeaders(encodedBody, requestURL, credential.pat, true)
 		if signErr != nil {
 			return nil, signErr
 		}
@@ -188,9 +237,13 @@ func (t *OutboundTransformer) TransformRequest(ctx context.Context, llmReq *llm.
 		Query: url.Values{
 			"FetchKeys": []string{chatFetchKeys},
 			"AgentId":   []string{chatAgentID},
+			"Encode":    []string{"1"},
 		},
-		Headers:   headers,
-		Body:      body,
+		Headers: headers,
+		Body:    encodedBody,
+		// Only the credential digest travels with the request, so a logged request
+		// can never leak the configured key.
+		Metadata:  map[string]string{credentialMetadataKey: credentialID},
 		APIFormat: string(llm.APIFormatOpenAIChatCompletion),
 		// The Qoder protocol headers (COSY signature, model key, Accept) are part of
 		// the signed request, so an inbound request must not be able to overwrite them.
@@ -199,17 +252,70 @@ func (t *OutboundTransformer) TransformRequest(ctx context.Context, llmReq *llm.
 		// The gateway answers this route with an event stream even for a
 		// non-streaming call, and rejects `Accept: application/json` with HTTP 500.
 		PreserveAcceptHeader: true,
+		// The stream must not be buffered by a transparent gzip round trip.
+		PreserveAcceptEncoding: true,
 	}, nil
 }
 
-// TransformError drops the cached credential when the upstream rejected it, so the
-// next attempt exchanges a fresh one instead of reusing a revoked token.
-func (t *OutboundTransformer) TransformError(ctx context.Context, err *httpclient.Error) *llm.ResponseError {
-	if err != nil && isAuthStatus(err.StatusCode, err.Body) {
-		t.tokens.invalidateAll()
+// credentialMetadataKey names the request metadata entry that carries the
+// credential digest, so a failure can evict exactly the credential that produced it.
+const credentialMetadataKey = "qoder.credential_id"
+
+// credentialIDOf recovers the credential digest a request was signed with.
+func credentialIDOf(req *httpclient.Request) string {
+	if req == nil || req.Metadata == nil {
+		return ""
 	}
 
-	return t.Outbound.TransformError(ctx, err)
+	return req.Metadata[credentialMetadataKey]
+}
+
+// TransformError drops the cached credential when the upstream rejected it, so the
+// next attempt exchanges a fresh one instead of reusing a revoked token, and maps
+// the status onto one axonhub can act on: a queued model is a throttle worth
+// retrying, and a provider failure is a server-side stumble.
+func (t *OutboundTransformer) TransformError(ctx context.Context, err *httpclient.Error) *llm.ResponseError {
+	if err == nil {
+		return t.Outbound.TransformError(ctx, err)
+	}
+
+	upstream := &upstreamError{status: err.StatusCode, body: string(err.Body)}
+	if upstream.isAuthFailure() {
+		t.evictCredential(credentialIDOf(err.Request))
+	}
+
+	// A queued model asks the caller to come back later; carrying that as a
+	// Retry-After keeps the pipeline from hammering a saturated model.
+	if seconds := upstream.retryAfterSeconds(); seconds > 0 && err.Headers != nil {
+		err.Headers.Set("Retry-After", strconv.Itoa(seconds))
+	}
+
+	respErr := t.Outbound.TransformError(ctx, err)
+	if respErr != nil {
+		respErr.StatusCode = upstream.mappedStatus()
+	}
+
+	return respErr
+}
+
+// upstreamResponseError renders an in-stream upstream rejection as an axonhub error.
+//
+// Returning a typed error (rather than a bare one) is what lets the pipeline retry
+// a queued request or a provider failure instead of failing the call outright.
+func upstreamResponseError(err error) error {
+	var upstream *upstreamError
+	if !errors.As(err, &upstream) {
+		return err
+	}
+
+	return &llm.ResponseError{
+		StatusCode: upstream.mappedStatus(),
+		Detail: llm.ErrorDetail{
+			Message: upstream.Error(),
+			Type:    "qoder_upstream_error",
+			Code:    codeFromBody(upstream.body),
+		},
+	}
 }
 
 // TransformResponse turns a complete SSE body into a unified response.
@@ -219,11 +325,12 @@ func (t *OutboundTransformer) TransformResponse(ctx context.Context, httpResp *h
 	}
 
 	if httpResp.StatusCode >= 400 {
-		if isAuthStatus(httpResp.StatusCode, httpResp.Body) {
-			t.tokens.invalidateAll()
+		upstream := &upstreamError{status: httpResp.StatusCode, body: string(httpResp.Body)}
+		if upstream.isAuthFailure() {
+			t.evictCredential(credentialIDOf(httpResp.Request))
 		}
 
-		return nil, fmt.Errorf("qoder: HTTP error %d: %s", httpResp.StatusCode, truncateForError(httpResp.Body))
+		return nil, upstreamResponseError(upstream)
 	}
 
 	if len(httpResp.Body) == 0 {
@@ -239,7 +346,13 @@ func (t *OutboundTransformer) TransformResponse(ctx context.Context, httpResp *h
 	if err != nil {
 		t.invalidateOnAuthFailure(err)
 
-		return nil, err
+		return nil, upstreamResponseError(err)
+	}
+
+	// Every frame was noise or a quota marker: handing back an empty success would
+	// hide the real answer from the caller.
+	if len(unwrapped) == 0 {
+		return nil, truncatedStreamError("the stream carried no model chunks")
 	}
 
 	aggregated, _, err := openai.AggregateStreamChunks(ctx, unwrapped, openai.DefaultTransformChunk)
@@ -252,8 +365,88 @@ func (t *OutboundTransformer) TransformResponse(ctx context.Context, httpResp *h
 		return nil, fmt.Errorf("qoder: failed to decode aggregated response: %w", err)
 	}
 
+	// A stream that ended without the terminator and without a finish reason was
+	// cut short; reporting it as a success would return a partial answer. The
+	// aggregator fills a missing finish reason with "stop", so the raw chunks are
+	// the only place the difference is still visible.
+	if !hasDoneMarker(events) && !hasFinishReasonInChunks(unwrapped) {
+		return nil, truncatedStreamError("the stream ended without a terminator")
+	}
+
 	return oaiResp.ToLLMResponse(), nil
 }
+
+// hasFinishReasonInChunks reports whether any chunk announced a finish reason.
+func hasFinishReasonInChunks(events []*httpclient.StreamEvent) bool {
+	for _, event := range events {
+		if event == nil {
+			continue
+		}
+
+		if reason := gjson.GetBytes(event.Data, "choices.0.finish_reason"); reason.Exists() && reason.String() != "" {
+			return true
+		}
+	}
+
+	return false
+}
+
+// truncatedStreamError reports an incomplete stream as a transport failure, which
+// the pipeline treats as retryable.
+func truncatedStreamError(detail string) error {
+	return &llm.ResponseError{
+		StatusCode: http.StatusBadGateway,
+		Detail: llm.ErrorDetail{
+			Message: "qoder connection ended prematurely: " + detail,
+			Type:    "qoder_truncated_stream",
+		},
+	}
+}
+
+// doneTrackingStream fails a stream that ended without the terminator.
+type doneTrackingStream struct {
+	inner     streams.Stream[*llm.Response]
+	sawDone   bool
+	sawFinish bool
+	err       error
+}
+
+func (s *doneTrackingStream) Next() bool {
+	if !s.inner.Next() {
+		if !s.sawDone && !s.sawFinish && s.err == nil && s.inner.Err() == nil {
+			s.err = truncatedStreamError("the stream ended without a terminator")
+		}
+
+		return false
+	}
+
+	current := s.inner.Current()
+	if current == llm.DoneResponse {
+		s.sawDone = true
+
+		return true
+	}
+
+	for _, choice := range current.Choices {
+		if choice.FinishReason != nil && *choice.FinishReason != "" {
+			s.sawFinish = true
+		}
+	}
+
+	return true
+}
+
+func (s *doneTrackingStream) Current() *llm.Response { return s.inner.Current() }
+
+func (s *doneTrackingStream) Err() error {
+	if s.err != nil {
+		return s.err
+	}
+
+	return s.inner.Err()
+}
+
+func (s *doneTrackingStream) Close() error { return s.inner.Close() }
 
 // TransformStream unwraps the Qoder envelope and delegates the inner chunks to OpenAI.
 func (t *OutboundTransformer) TransformStream(
@@ -269,7 +462,7 @@ func (t *OutboundTransformer) TransformStream(
 		if err != nil {
 			t.invalidateOnAuthFailure(err)
 
-			return nil, err
+			return nil, upstreamResponseError(err)
 		}
 
 		if len(inner) == 0 {
@@ -287,7 +480,12 @@ func (t *OutboundTransformer) TransformStream(
 		return event != nil
 	})
 
-	return t.Outbound.TransformStream(ctx, filtered)
+	transformed, err := t.Outbound.TransformStream(ctx, filtered)
+	if err != nil {
+		return nil, err
+	}
+
+	return &doneTrackingStream{inner: transformed}, nil
 }
 
 // AggregateStreamChunks unwraps the envelope before delegating to the OpenAI aggregator.
@@ -297,10 +495,22 @@ func (t *OutboundTransformer) AggregateStreamChunks(
 ) ([]byte, llm.ResponseMeta, error) {
 	unwrapped, err := unwrapEvents(chunks)
 	if err != nil {
-		return nil, llm.ResponseMeta{}, err
+		return nil, llm.ResponseMeta{}, upstreamResponseError(err)
 	}
 
 	return openai.AggregateStreamChunks(ctx, unwrapped, openai.DefaultTransformChunk)
+}
+
+// evictCredential drops one cached credential, or every one when the failing
+// credential cannot be identified (an error raised mid-stream).
+func (t *OutboundTransformer) evictCredential(id string) {
+	if id == "" {
+		t.tokens.invalidateAll()
+
+		return
+	}
+
+	t.tokens.invalidate(id)
 }
 
 // invalidateOnAuthFailure drops the cached credential when an envelope reported an
@@ -308,6 +518,8 @@ func (t *OutboundTransformer) AggregateStreamChunks(
 func (t *OutboundTransformer) invalidateOnAuthFailure(err error) {
 	var upstream *upstreamError
 	if errors.As(err, &upstream) && upstream.isAuthFailure() {
+		// A mid-stream failure carries no request, so the credential cannot be
+		// narrowed down here.
 		t.tokens.invalidateAll()
 	}
 }
