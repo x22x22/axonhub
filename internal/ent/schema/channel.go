@@ -87,6 +87,7 @@ func (Channel) Fields() []ent.Field {
 				"ollama",
 				"typesafe",
 				"bailian_systemone",
+				"qoder",
 			).
 			Annotations(
 				entgql.OrderField("TYPE"),

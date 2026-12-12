@@ -269,7 +269,9 @@ func (hc *HttpClient) Do(ctx context.Context, request *Request) (*Response, erro
 		return nil, fmt.Errorf("failed to build HTTP request: %w", err)
 	}
 
-	rawReq.Header.Set("Accept", "application/json")
+	if !request.PreserveAcceptHeader {
+		rawReq.Header.Set("Accept", "application/json")
+	}
 
 	rawResp, err := hc.doWithSpan(ctx, rawReq)
 	if err != nil {

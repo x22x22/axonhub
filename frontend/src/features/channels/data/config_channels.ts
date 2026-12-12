@@ -31,6 +31,7 @@ import {
   AiHubMix,
 } from '@lobehub/icons';
 import { NanoGPTIcon } from '../components/nanogpt-icon';
+import { QoderIcon } from '../components/qoder-icon';
 import { TypeSafeIcon } from '../components/typesafe-icon';
 import { BURNCLOUD_DEFAULT_MODELS } from './burncloud-models';
 import { ApiFormat, ChannelType } from './schema';
@@ -609,6 +610,35 @@ export const CHANNEL_CONFIGS: Record<ChannelType, ChannelConfig> = {
     apiFormat: 'ollama/chat' as ApiFormat,
     color: 'bg-slate-100 text-slate-800 border-slate-200',
     icon: Ollama,
+  },
+  qoder: {
+    channelType: 'qoder',
+    // China region, the only region verified against the live service. The
+    // international region (https://api3.qoder.sh) is UNVERIFIED: the reference
+    // client speaks the same protocol there with a different origin, but this
+    // channel has not been tested against it.
+    baseURL: 'https://gateway.qoder.com.cn',
+    defaultModels: [
+      'auto',
+      'fast',
+      'qmodel_latest',
+      'qmodel_38max',
+      'qfmodel',
+      'mmodel_latest',
+      'jmodel',
+      'dmodel',
+      'dfmodel',
+      'gmodel_latest',
+      'gmodel',
+      'gfmodel',
+      'kmodel_latest',
+      'kmodel',
+      'mmodel',
+      'xmodel',
+    ],
+    apiFormat: OPENAI_CHAT_COMPLETIONS,
+    color: 'bg-gray-900 text-white border-gray-900',
+    icon: QoderIcon,
   },
 };
 

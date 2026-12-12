@@ -174,7 +174,9 @@ func MergeInboundRequest(dest, src *Request) *Request {
 		return dest
 	}
 
-	dest.Headers = MergeHTTPHeaders(dest.Headers, src.Headers)
+	if !dest.SkipInboundHeaderMerge {
+		dest.Headers = MergeHTTPHeaders(dest.Headers, src.Headers)
+	}
 
 	if !dest.SkipInboundQueryMerge {
 		dest.Query = MergeHTTPQuery(dest.Query, src.Query)

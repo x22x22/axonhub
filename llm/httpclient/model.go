@@ -56,6 +56,16 @@ type Request struct {
 	// inbound request from being merged into this request during MergeInboundRequest.
 	SkipInboundQueryMerge bool `json:"-"`
 
+	// SkipInboundHeaderMerge when set to true, prevents headers from the original
+	// inbound request from being merged into this request during MergeInboundRequest.
+	// Use it for upstreams with a fixed protocol whose headers a client must not be
+	// able to overwrite.
+	SkipInboundHeaderMerge bool `json:"-"`
+
+	// PreserveAcceptHeader when set to true, keeps the Accept header built by the
+	// transformer instead of the "application/json" default applied by Do.
+	// Use it for upstreams that answer a non-streaming request with an event stream.
+	PreserveAcceptHeader bool `json:"-"`
 }
 
 
