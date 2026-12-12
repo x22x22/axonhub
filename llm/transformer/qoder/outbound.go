@@ -8,7 +8,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 
 	"github.com/tidwall/gjson"
@@ -284,15 +283,19 @@ func (t *OutboundTransformer) TransformError(ctx context.Context, err *httpclien
 		t.evictCredential(credentialIDOf(err.Request))
 	}
 
-	// A queued model asks the caller to come back later; carrying that as a
-	// Retry-After keeps the pipeline from hammering a saturated model.
-	if seconds := upstream.retryAfterSeconds(); seconds > 0 && err.Headers != nil {
-		err.Headers.Set("Retry-After", strconv.Itoa(seconds))
+	respErr := t.Outbound.TransformError(ctx, err)
+	if respErr == nil {
+		return respErr
 	}
 
-	respErr := t.Outbound.TransformError(ctx, err)
-	if respErr != nil {
-		respErr.StatusCode = upstream.mappedStatus()
+	respErr.StatusCode = upstream.mappedStatus()
+
+	// The wait the upstream asked for travels in the message: the pipeline classifies
+	// a retry on the status alone, and a ResponseError does not carry the headers a
+	// Retry-After would live in.
+	if seconds := upstream.retryAfterSeconds(); seconds > 0 {
+		respErr.Detail.Message = fmt.Sprintf("%s (upstream asked to retry after %ds)",
+			respErr.Detail.Message, seconds)
 	}
 
 	return respErr
@@ -355,7 +358,7 @@ func (t *OutboundTransformer) TransformResponse(ctx context.Context, httpResp *h
 		return nil, truncatedStreamError("the stream carried no model chunks")
 	}
 
-	aggregated, _, err := openai.AggregateStreamChunks(ctx, unwrapped, openai.DefaultTransformChunk)
+	aggregated, _, err := openai.AggregateStreamChunks(ctx, applyThinkingToEvents(unwrapped), openai.DefaultTransformChunk)
 	if err != nil {
 		return nil, fmt.Errorf("qoder: failed to aggregate response: %w", err)
 	}
@@ -480,13 +483,72 @@ func (t *OutboundTransformer) TransformStream(
 		return event != nil
 	})
 
-	transformed, err := t.Outbound.TransformStream(ctx, filtered)
+	transformed, err := t.Outbound.TransformStream(ctx, &thinkingStream{inner: filtered})
 	if err != nil {
 		return nil, err
 	}
 
 	return &doneTrackingStream{inner: transformed}, nil
 }
+
+// thinkingStream splits inline reasoning tags as a stream flows through, and emits
+// whatever the parser still holds once the source is exhausted.
+type thinkingStream struct {
+	inner     streams.Stream[*httpclient.StreamEvent]
+	parser    *thinkingParser
+	current   *httpclient.StreamEvent
+	lastChunk []byte
+	flushed   bool
+}
+
+func (s *thinkingStream) Next() bool {
+	if s.parser == nil {
+		s.parser = newThinkingParser()
+	}
+
+	if s.inner.Next() {
+		event := s.inner.Current()
+		if event == nil {
+			s.current = nil
+
+			return true
+		}
+
+		rewritten := applyThinking(event.Data, s.parser)
+
+		s.current = &httpclient.StreamEvent{
+			LastEventID: event.LastEventID,
+			Type:        event.Type,
+			Data:        rewritten,
+		}
+
+		if len(rewritten) > 0 && rewritten[0] == '{' {
+			s.lastChunk = rewritten
+		}
+
+		return true
+	}
+
+	if s.flushed {
+		return false
+	}
+
+	s.flushed = true
+
+	if tail := flushThinking(s.parser, s.lastChunk); tail != nil {
+		s.current = &httpclient.StreamEvent{Data: tail}
+
+		return true
+	}
+
+	return false
+}
+
+func (s *thinkingStream) Current() *httpclient.StreamEvent { return s.current }
+
+func (s *thinkingStream) Err() error { return s.inner.Err() }
+
+func (s *thinkingStream) Close() error { return s.inner.Close() }
 
 // AggregateStreamChunks unwraps the envelope before delegating to the OpenAI aggregator.
 func (t *OutboundTransformer) AggregateStreamChunks(
@@ -498,7 +560,7 @@ func (t *OutboundTransformer) AggregateStreamChunks(
 		return nil, llm.ResponseMeta{}, upstreamResponseError(err)
 	}
 
-	return openai.AggregateStreamChunks(ctx, unwrapped, openai.DefaultTransformChunk)
+	return openai.AggregateStreamChunks(ctx, applyThinkingToEvents(unwrapped), openai.DefaultTransformChunk)
 }
 
 // evictCredential drops one cached credential, or every one when the failing

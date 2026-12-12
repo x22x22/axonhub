@@ -312,3 +312,77 @@ func TestLiveToolCallsThroughRealClient(t *testing.T) {
 		t.Fatalf("tool arguments are not valid JSON: %q", toolArgs.String())
 	}
 }
+
+// TestLiveThinkingTagsAreSplit verifies that inline reasoning tags leave the
+// visible content on a real response.
+func TestLiveThinkingTagsAreSplit(t *testing.T) {
+	outbound, client := liveSetup(t)
+	ctx := liveContext(t)
+
+	// This prompt makes the model write its reasoning into the content with tags,
+	// which is the shape the parser exists for.
+	content := "Think step by step, then answer. Format: <think>reasoning</think> then ANSWER: <word>. Question: 2+2?"
+	stream := true
+	llmReq := &llm.Request{
+		Model:  liveModel(),
+		Stream: &stream,
+		Messages: []llm.Message{
+			{Role: "user", Content: llm.MessageContent{Content: &content}},
+		},
+	}
+
+	req, err := outbound.TransformRequest(ctx, llmReq)
+	if err != nil {
+		t.Fatalf("TransformRequest failed: %v", err)
+	}
+
+	req = applyInboundHeaders(req)
+
+	events, err := client.DoStream(ctx, req)
+	if err != nil {
+		t.Fatalf("live request failed: %v", err)
+	}
+
+	llmStream, err := outbound.TransformStream(ctx, events)
+	if err != nil {
+		t.Fatalf("TransformStream failed: %v", err)
+	}
+
+	var text, reasoning strings.Builder
+
+	for llmStream.Next() {
+		resp := llmStream.Current()
+		if resp == nil || resp == llm.DoneResponse {
+			continue
+		}
+
+		for _, choice := range resp.Choices {
+			if choice.Delta == nil {
+				continue
+			}
+
+			if choice.Delta.Content.Content != nil {
+				text.WriteString(*choice.Delta.Content.Content)
+			}
+
+			if choice.Delta.ReasoningContent != nil {
+				reasoning.WriteString(*choice.Delta.ReasoningContent)
+			}
+		}
+	}
+
+	if err := llmStream.Err(); err != nil {
+		t.Fatalf("stream error: %v", err)
+	}
+
+	t.Logf("content=%q", text.String())
+	t.Logf("reasoning(120)=%q", truncateRunes(reasoning.String(), 120))
+
+	if strings.Contains(text.String(), "<think>") || strings.Contains(text.String(), "</think>") {
+		t.Errorf("the visible content must not carry reasoning tags, got %q", text.String())
+	}
+
+	if text.Len() == 0 && reasoning.Len() == 0 {
+		t.Fatal("the response carried no content")
+	}
+}

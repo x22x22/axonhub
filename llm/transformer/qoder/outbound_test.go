@@ -1257,20 +1257,25 @@ func TestTransformErrorMapsStatuses(t *testing.T) {
 	}
 }
 
-func TestTransformErrorPropagatesRetryAfter(t *testing.T) {
+func TestTransformErrorReportsTheUpstreamWait(t *testing.T) {
 	identity := newIdentityServer(t)
 	outbound := newTestOutbound(t, identity, "sa-key", CredentialAuto)
 
-	headers := make(http.Header)
-
-	outbound.TransformError(context.Background(), &httpclient.Error{
+	respErr := outbound.TransformError(context.Background(), &httpclient.Error{
 		StatusCode: http.StatusForbidden,
 		Body:       []byte(`{"code":"10605","message":"{\"retryAfterSeconds\":30}"}`),
-		Headers:    headers,
+		Headers:    make(http.Header),
 	})
+	if respErr == nil {
+		t.Fatal("TransformError must return a response error")
+	}
 
-	if got := headers.Get("Retry-After"); got != "30" {
-		t.Errorf("Retry-After = %q, want 30", got)
+	if !strings.Contains(respErr.Detail.Message, "30") {
+		t.Errorf("message = %q, want it to name the upstream wait", respErr.Detail.Message)
+	}
+
+	if got := respErr.StatusCode; got != http.StatusTooManyRequests {
+		t.Errorf("status = %d, want 429 so the pipeline retries", got)
 	}
 }
 
