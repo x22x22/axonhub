@@ -623,6 +623,7 @@ export const CHANNEL_CONFIGS: Record<ChannelType, ChannelConfig> = {
       'fast',
       'qmodel_latest',
       'qmodel_38max',
+      'qmodel_38o',
       'qfmodel',
       'mmodel_latest',
       'jmodel',

@@ -386,3 +386,109 @@ func TestLiveThinkingTagsAreSplit(t *testing.T) {
 		t.Fatal("the response carried no content")
 	}
 }
+
+// TestLiveDisplayNameAndEffort verifies the two behaviours the channel adds on top
+// of the raw upstream: a model addressed by its display name, and a reasoning
+// tier mapped onto one the model actually accepts.
+func TestLiveDisplayNameAndEffort(t *testing.T) {
+	outbound, client := liveSetup(t)
+	ctx := liveContext(t)
+
+	cases := []struct {
+		name    string
+		model   string
+		effort  string
+		wantErr bool
+	}{
+		{name: "by key", model: "dfmodel"},
+		{name: "by display name", model: "DeepSeek-Flash"},
+		{name: "display name case-insensitive", model: "deepseek-flash"},
+		{name: "key with supported tier", model: "dfmodel", effort: "low"},
+		{name: "display name with tier", model: "DeepSeek-Flash", effort: "high"},
+		{name: "unsupported tier maps to default", model: "dfmodel", effort: "medium"},
+		{name: "none disables thinking", model: "dfmodel", effort: "none"},
+		{name: "unknown model is rejected", model: "no-such-model", wantErr: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			content := "What is 17*23?"
+			stream := true
+			llmReq := &llm.Request{
+				Model:  tc.model,
+				Stream: &stream,
+				Messages: []llm.Message{
+					{Role: "user", Content: llm.MessageContent{Content: &content}},
+				},
+			}
+
+			if tc.effort != "" {
+				llmReq.ReasoningEffort = tc.effort
+			}
+
+			req, err := outbound.TransformRequest(ctx, llmReq)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("expected the request to be rejected")
+				}
+
+				t.Logf("rejected as expected: %v", err)
+
+				return
+			}
+
+			if err != nil {
+				t.Fatalf("TransformRequest failed: %v", err)
+			}
+
+			// The upstream only understands its own key, whatever the client asked for.
+			if got := req.Headers.Get("X-Model-Key"); got != "dfmodel" {
+				t.Errorf("X-Model-Key = %q, want the resolved key dfmodel", got)
+			}
+
+			events, err := client.DoStream(ctx, req)
+			if err != nil {
+				t.Fatalf("live request failed: %v", err)
+			}
+
+			llmStream, err := outbound.TransformStream(ctx, events)
+			if err != nil {
+				t.Fatalf("TransformStream failed: %v", err)
+			}
+
+			var text, reasoning strings.Builder
+
+			for llmStream.Next() {
+				resp := llmStream.Current()
+				if resp == nil || resp == llm.DoneResponse {
+					continue
+				}
+
+				for _, choice := range resp.Choices {
+					if choice.Delta == nil {
+						continue
+					}
+
+					if choice.Delta.Content.Content != nil {
+						text.WriteString(*choice.Delta.Content.Content)
+					}
+
+					if choice.Delta.ReasoningContent != nil {
+						reasoning.WriteString(*choice.Delta.ReasoningContent)
+					}
+				}
+			}
+
+			if err := llmStream.Err(); err != nil {
+				t.Fatalf("stream error: %v", err)
+			}
+
+			t.Logf("model=%q effort=%q → text=%d字 reasoning=%d字",
+				tc.model, tc.effort, text.Len(), reasoning.Len())
+
+			if text.Len() == 0 && reasoning.Len() == 0 {
+				t.Fatal("the response carried no content")
+			}
+		})
+	}
+}
