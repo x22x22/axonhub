@@ -93,6 +93,7 @@ function useDebounce<T>(value: T, delay: number): T {
 // Memoized FetchedModelItem component
 const FetchedModelItem = memo(({
   model,
+  name,
   isAdded,
   isSelected,
   onToggle,
@@ -100,6 +101,7 @@ const FetchedModelItem = memo(({
   willRemoveLabel
 }: {
   model: string;
+  name?: string;
   isAdded: boolean;
   isSelected: boolean;
   onToggle: () => void;
@@ -122,11 +124,18 @@ const FetchedModelItem = memo(({
           className='flex-1 cursor-pointer truncate'
           onClick={onToggle}
         >
-          {model}
+          {name ? (
+            <>
+              {name}
+              <span className='text-muted-foreground ml-1.5 font-mono text-xs'>({model})</span>
+            </>
+          ) : (
+            model
+          )}
         </span>
       </TooltipTrigger>
       <TooltipContent>
-        <p className='max-w-xs break-all'>{model}</p>
+        <p className='max-w-xs break-all'>{name ? `${name} (${model})` : model}</p>
       </TooltipContent>
     </Tooltip>
     {isAdded && !isSelected && (
@@ -254,6 +263,9 @@ export function ChannelsActionDialog({ currentRow, duplicateFromRow, open, onOpe
   const [newModel, setNewModel] = useState('');
   const [selectedDefaultModels, setSelectedDefaultModels] = useState<string[]>([]);
   const [fetchedModels, setFetchedModels] = useState<string[]>([]);
+  // Display labels keyed by model id. Selection and routing stay on the id; the
+  // label only decides what the picker shows.
+  const [fetchedModelNames, setFetchedModelNames] = useState<Record<string, string>>({});
   const [useFetchedModels, setUseFetchedModels] = useState(false);
   const providerRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const providerListRef = useRef<HTMLDivElement | null>(null);
@@ -683,6 +695,7 @@ export function ChannelsActionDialog({ currentRow, duplicateFromRow, open, onOpe
         form.setValue('type', 'codex');
         if (!isEdit) {
           setFetchedModels([]);
+          setFetchedModelNames({});
           setUseFetchedModels(false);
         }
         return;
@@ -693,6 +706,7 @@ export function ChannelsActionDialog({ currentRow, duplicateFromRow, open, onOpe
         form.setValue('type', 'antigravity');
         if (!isEdit) {
           setFetchedModels([]);
+          setFetchedModelNames({});
           setUseFetchedModels(false);
           // Set default Base URL only if empty
           const baseURL = getDefaultBaseURL('antigravity');
@@ -731,6 +745,7 @@ export function ChannelsActionDialog({ currentRow, duplicateFromRow, open, onOpe
             }
           }
           setFetchedModels([]);
+          setFetchedModelNames({});
           setUseFetchedModels(false);
         }
       }
@@ -1180,7 +1195,15 @@ export function ChannelsActionDialog({ currentRow, duplicateFromRow, open, onOpe
 
       const models = result.models.map((m) => m.id);
       if (models?.length) {
+        const names: Record<string, string> = {};
+        for (const model of result.models) {
+          if (model.name && model.name !== model.id) {
+            names[model.id] = model.name;
+          }
+        }
+
         setFetchedModels(models);
+        setFetchedModelNames(names);
         setUseFetchedModels(true);
         setShowFetchedModelsPanel(true);
         setShowSupportedModelsPanel(false);
@@ -1252,10 +1275,10 @@ export function ChannelsActionDialog({ currentRow, duplicateFromRow, open, onOpe
     }
     if (debouncedFetchedModelsSearch.trim()) {
       const search = debouncedFetchedModelsSearch.toLowerCase();
-      models = models.filter((model) => model.toLowerCase().includes(search));
+      models = models.filter((model) => model.toLowerCase().includes(search) || (fetchedModelNames[model] ?? '').toLowerCase().includes(search));
     }
     return models;
-  }, [fetchedModels, debouncedFetchedModelsSearch, showNotAddedModelsOnly, supportedModels, applyPatternFilter, watchedAutoSyncPattern, patternError]);
+  }, [fetchedModels, fetchedModelNames, debouncedFetchedModelsSearch, showNotAddedModelsOnly, supportedModels, applyPatternFilter, watchedAutoSyncPattern, patternError]);
 
   // Toggle selection for fetched model
   const toggleFetchedModelSelection = useCallback((model: string) => {
@@ -1410,6 +1433,7 @@ export function ChannelsActionDialog({ currentRow, duplicateFromRow, open, onOpe
             setManualModels(initialRow?.manualModels || []);
             setSelectedDefaultModels([]);
             setFetchedModels([]);
+            setFetchedModelNames({});
             setUseFetchedModels(false);
             // Reset expandable panel states
             setShowFetchedModelsPanel(false);
@@ -2499,6 +2523,7 @@ export function ChannelsActionDialog({ currentRow, duplicateFromRow, open, onOpe
                         >
                           <FetchedModelItem
                             model={model}
+                            name={fetchedModelNames[model]}
                             isAdded={isAdded}
                             isSelected={isSelected}
                             onToggle={() => toggleFetchedModelSelection(model)}

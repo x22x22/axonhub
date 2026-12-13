@@ -806,6 +806,11 @@ func findUnassociatedChannels(channels []*ent.Channel, associations []*objects.M
 
 type ModelIdentify struct {
 	ID string `json:"id"`
+
+	// Name is a human-readable label for the same model. It is presentation
+	// only: callers select and route by ID, and a provider that does not supply
+	// one leaves it empty.
+	Name string `json:"name"`
 }
 
 type UnassociatedChannel struct {
