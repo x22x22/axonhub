@@ -162,15 +162,29 @@ func buildRequestBody(oaiReq *openai.Request, model *CatalogModel, task taskIden
 		}
 	}
 
-	isReasoning := model != nil && model.IsReasoning
-	if effort := oaiReq.ReasoningEffort; effort != "" {
-		parameters["reasoning_effort"] = effort
-		isReasoning = effort != "none"
+	modelKey := oaiReq.Model
+	if model != nil && model.ID != "" {
+		// The request may have named the model by its display name; the upstream
+		// only understands the key.
+		modelKey = model.ID
 	}
 
-	modelKey := oaiReq.Model
 	if modelKey == "" {
 		modelKey = "auto"
+	}
+
+	isReasoning := model != nil && model.IsReasoning
+
+	if effort := oaiReq.ReasoningEffort; effort != "" {
+		if model != nil {
+			mapped, enabled := model.ResolveEffort(effort)
+			isReasoning = enabled
+			parameters["reasoning_effort"] = mapped
+		} else {
+			// No catalog, so the tier cannot be validated; pass it through.
+			isReasoning = effort != effortNone
+			parameters["reasoning_effort"] = effort
+		}
 	}
 
 	source := "system"

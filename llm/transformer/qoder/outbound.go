@@ -187,9 +187,26 @@ func (t *OutboundTransformer) TransformRequest(ctx context.Context, llmReq *llm.
 	}
 
 	// The catalog is best effort: a request must still go out when discovery fails.
-	model := t.tokens.model(ctx, key, t.baseURL, llmReq.Model)
+	models := t.tokens.models(ctx, key, t.baseURL)
 
-	task := t.tasks.resolve(credentialID, llmReq.Model, openingUserText(oaiReq))
+	var (
+		model    *CatalogModel
+		modelKey = llmReq.Model
+	)
+
+	if models != nil {
+		found, err := resolveCatalogModel(models, llmReq.Model)
+		if err != nil {
+			// The upstream answers an unknown model code with the default pool
+			// instead of an error, so a typo would silently bill another model.
+			return nil, err
+		}
+
+		model = &found
+		modelKey = found.ID
+	}
+
+	task := t.tasks.resolve(credentialID, modelKey, openingUserText(oaiReq))
 
 	body, err := buildRequestBody(oaiReq, model, task)
 	if err != nil {
@@ -212,7 +229,7 @@ func (t *OutboundTransformer) TransformRequest(ctx context.Context, llmReq *llm.
 	headers.Set("Accept", "text/event-stream")
 	headers.Set("Cache-Control", "no-cache")
 	headers.Set("Accept-Encoding", "identity")
-	headers.Set("X-Model-Key", llmReq.Model)
+	headers.Set("X-Model-Key", modelKey)
 	headers.Set("X-Model-Source", modelSource)
 
 	if credential.pat != nil {
