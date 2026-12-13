@@ -440,7 +440,8 @@ type ModelIdentify {
   id: String!
   """
   Human-readable label for the same model. Presentation only: select and route
-  by `id`. Null when the provider does not supply one.
+  by `id`. Empty when the provider supplies no label or the label would only
+  repeat the id; a client must treat both "" and null as "no label".
   """
   name: String
 }

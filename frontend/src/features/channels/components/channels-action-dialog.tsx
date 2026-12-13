@@ -695,6 +695,7 @@ export function ChannelsActionDialog({ currentRow, duplicateFromRow, open, onOpe
         form.setValue('type', 'codex');
         if (!isEdit) {
           setFetchedModels([]);
+          setFetchedModelNames({});
           setUseFetchedModels(false);
         }
         return;
@@ -705,6 +706,7 @@ export function ChannelsActionDialog({ currentRow, duplicateFromRow, open, onOpe
         form.setValue('type', 'antigravity');
         if (!isEdit) {
           setFetchedModels([]);
+          setFetchedModelNames({});
           setUseFetchedModels(false);
           // Set default Base URL only if empty
           const baseURL = getDefaultBaseURL('antigravity');
@@ -743,6 +745,7 @@ export function ChannelsActionDialog({ currentRow, duplicateFromRow, open, onOpe
             }
           }
           setFetchedModels([]);
+          setFetchedModelNames({});
           setUseFetchedModels(false);
         }
       }
@@ -1430,6 +1433,7 @@ export function ChannelsActionDialog({ currentRow, duplicateFromRow, open, onOpe
             setManualModels(initialRow?.manualModels || []);
             setSelectedDefaultModels([]);
             setFetchedModels([]);
+            setFetchedModelNames({});
             setUseFetchedModels(false);
             // Reset expandable panel states
             setShowFetchedModelsPanel(false);
