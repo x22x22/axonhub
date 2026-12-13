@@ -438,6 +438,11 @@ type FetchModelsPayload {
 
 type ModelIdentify {
   id: String!
+  """
+  Human-readable label for the same model. Presentation only: select and route
+  by `id`. Null when the provider does not supply one.
+  """
+  name: String
 }
 
 type ModelIdentityWithStatus {

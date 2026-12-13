@@ -755,7 +755,8 @@ type ComplexityRoot struct {
 	}
 
 	ModelIdentify struct {
-		ID func(childComplexity int) int
+		ID   func(childComplexity int) int
+		Name func(childComplexity int) int
 	}
 
 	ModelIdentityWithStatus struct {
@@ -4596,6 +4597,12 @@ func (e *executableSchema) Complexity(ctx context.Context, typeName, field strin
 		}
 
 		return e.complexity.ModelIdentify.ID(childComplexity), true
+	case "ModelIdentify.name":
+		if e.complexity.ModelIdentify.Name == nil {
+			break
+		}
+
+		return e.complexity.ModelIdentify.Name(childComplexity), true
 
 	case "ModelIdentityWithStatus.id":
 		if e.complexity.ModelIdentityWithStatus.ID == nil {
@@ -23140,6 +23147,8 @@ func (ec *executionContext) fieldContext_FetchModelsPayload_models(_ context.Con
 			switch field.Name {
 			case "id":
 				return ec.fieldContext_ModelIdentify_id(ctx, field)
+			case "name":
+				return ec.fieldContext_ModelIdentify_name(ctx, field)
 			}
 			return nil, fmt.Errorf("no field named %q was found under type ModelIdentify", field.Name)
 		},
@@ -25704,6 +25713,35 @@ func (ec *executionContext) _ModelIdentify_id(ctx context.Context, field graphql
 }
 
 func (ec *executionContext) fieldContext_ModelIdentify_id(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "ModelIdentify",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _ModelIdentify_name(ctx context.Context, field graphql.CollectedField, obj *biz.ModelIdentify) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		ec.fieldContext_ModelIdentify_name,
+		func(ctx context.Context) (any, error) {
+			return obj.Name, nil
+		},
+		nil,
+		ec.marshalOString2string,
+		true,
+		false,
+	)
+}
+
+func (ec *executionContext) fieldContext_ModelIdentify_name(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
 	fc = &graphql.FieldContext{
 		Object:     "ModelIdentify",
 		Field:      field,
@@ -82396,6 +82434,8 @@ func (ec *executionContext) _ModelIdentify(ctx context.Context, sel ast.Selectio
 			if out.Values[i] == graphql.Null {
 				out.Invalids++
 			}
+		case "name":
+			out.Values[i] = ec._ModelIdentify_name(ctx, field, obj)
 		default:
 			panic("unknown field " + strconv.Quote(field.Name))
 		}

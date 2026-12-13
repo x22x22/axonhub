@@ -521,6 +521,7 @@ const FETCH_MODELS_QUERY = `
     fetchModels(input: $input) {
       models {
         id
+        name
       }
       error
     }
@@ -1277,7 +1278,7 @@ export function useFetchModels() {
       try {
         const data = await graphqlRequest<{
           fetchModels: {
-            models: Array<{ id: string }>;
+            models: Array<{ id: string; name?: string | null }>;
             error?: string | null;
           };
         }>(FETCH_MODELS_QUERY, { input });

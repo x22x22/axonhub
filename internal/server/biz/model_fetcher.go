@@ -410,26 +410,29 @@ func (f *ModelFetcher) fetchQoderModels(
 		}, nil
 	}
 
-	// Both spellings are offered: the key is what the upstream understands and
-	// the display name is what a client is shown. The upstream routes an unknown
-	// code to its default pool instead of rejecting it, so the transformer
-	// resolves either spelling back to the key before the request goes out.
-	//
-	// A display name shared by several models is left out: it cannot identify a
-	// model, and offering it would advertise a code that is refused when called.
-	// The key of every such model is still listed.
-	identifiers := make([]ModelIdentify, 0, len(models)*2)
+	return &FetchModelsResult{Models: buildQoderIdentifiers(models)}, nil
+}
+
+// buildQoderIdentifiers turns catalog models into picker entries: one entry per
+// model, carrying the key as the code and the display name as a label.
+//
+// A display name is dropped when it equals the key (it would repeat the code) or
+// when several models share it (it cannot identify a model, so showing it would
+// label the entry with something that is refused when called). The key of every
+// such model is still listed.
+func buildQoderIdentifiers(models []qoder.CatalogModel) []ModelIdentify {
+	identifiers := make([]ModelIdentify, 0, len(models))
 
 	for _, model := range models {
-		identifiers = append(identifiers, ModelIdentify{ID: model.ID})
-
 		name := model.DisplayName
-		if name != "" && name != model.ID && !model.NameAmbiguous {
-			identifiers = append(identifiers, ModelIdentify{ID: name})
+		if name == model.ID || model.NameAmbiguous {
+			name = ""
 		}
+
+		identifiers = append(identifiers, ModelIdentify{ID: model.ID, Name: name})
 	}
 
-	return &FetchModelsResult{Models: lo.Uniq(identifiers)}, nil
+	return lo.UniqBy(identifiers, func(m ModelIdentify) string { return m.ID })
 }
 
 type geminiListModelsResponse struct {
