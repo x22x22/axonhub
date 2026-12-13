@@ -3,6 +3,7 @@ package qoder
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -44,28 +45,52 @@ type CatalogModel struct {
 	// tier the gateway uses when it is handed one it does not know.
 	Efforts       []string
 	DefaultEffort string
+
+	// NameAmbiguous marks a display name shared by more than one model. Such a
+	// name cannot identify a model, so it is refused rather than resolved to
+	// whichever entry a map iteration happens to reach first.
+	NameAmbiguous bool
 }
 
 // effortNone disables thinking entirely.
 const effortNone = "none"
 
-// Resolves looks a requested model code up by key first, then by display name.
+var (
+	// errModelNotFound means the code matches neither a key nor a display name.
+	errModelNotFound = errors.New("qoder: model is not in the gateway catalog")
+
+	// errAmbiguousModelName means more than one model advertises that display name.
+	errAmbiguousModelName = errors.New("qoder: display name is shared by more than one model")
+)
+
+// resolveCatalogModel looks a requested model code up by key first, then by
+// display name.
 //
 // The upstream only understands its own keys: a display name is silently routed
 // to the default pool instead of being rejected, so accepting both spellings
 // here is what lets a client call a model by the name it was shown.
-func resolveCatalogModel(models map[string]CatalogModel, requested string) (CatalogModel, bool) {
+//
+// A display name that is shared by several models is refused: map iteration
+// order is random, so picking one would route the same request to different
+// models across runs. The key of every such model still resolves.
+func resolveCatalogModel(models map[string]CatalogModel, requested string) (CatalogModel, error) {
 	if model, ok := models[requested]; ok {
-		return model, true
+		return model, nil
 	}
 
 	for _, model := range models {
-		if strings.EqualFold(model.DisplayName, requested) {
-			return model, true
+		if !strings.EqualFold(model.DisplayName, requested) {
+			continue
 		}
+
+		if model.NameAmbiguous {
+			return CatalogModel{}, fmt.Errorf("%w: %q", errAmbiguousModelName, requested)
+		}
+
+		return model, nil
 	}
 
-	return CatalogModel{}, false
+	return CatalogModel{}, fmt.Errorf("%w: %q", errModelNotFound, requested)
 }
 
 // ResolveEffort maps a requested reasoning effort onto one this model accepts.
@@ -77,21 +102,21 @@ func resolveCatalogModel(models map[string]CatalogModel, requested string) (Cata
 // The `none` tier is forwarded rather than dropped: the upstream only stops
 // thinking when it receives that tier, and clearing is_reasoning alone leaves
 // reasoning running.
-func (m *CatalogModel) ResolveEffort(requested string) (effort string, enabled bool, ok bool) {
+func (m *CatalogModel) ResolveEffort(requested string) (effort string, enabled bool) {
 	requested = strings.ToLower(strings.TrimSpace(requested))
 
 	if requested == effortNone {
-		return effortNone, false, true
+		return effortNone, false
 	}
 
 	if len(m.Efforts) == 0 {
 		// The model advertises no tiers, so there is nothing to map onto.
-		return requested, m.IsReasoning, true
+		return requested, m.IsReasoning
 	}
 
 	for _, candidate := range m.Efforts {
 		if candidate == requested {
-			return requested, true, true
+			return requested, true
 		}
 	}
 
@@ -99,12 +124,12 @@ func (m *CatalogModel) ResolveEffort(requested string) (effort string, enabled b
 	if requested == "minimal" {
 		for _, candidate := range m.Efforts {
 			if candidate == "low" {
-				return "low", true, true
+				return "low", true
 			}
 		}
 	}
 
-	return m.DefaultEffort, true, true
+	return m.DefaultEffort, true
 }
 
 // catalogEntry is one raw entry of a scene.
@@ -277,22 +302,6 @@ func (m *tokenManager) models(ctx context.Context, key, baseURL string) map[stri
 	return models
 }
 
-// model returns the catalog entry for a model key, or nil when discovery failed
-// or the model is not advertised.
-func (m *tokenManager) model(ctx context.Context, key, baseURL, modelKey string) *CatalogModel {
-	models := m.models(ctx, key, baseURL)
-	if models == nil {
-		return nil
-	}
-
-	model, ok := models[modelKey]
-	if !ok {
-		return nil
-	}
-
-	return &model
-}
-
 // parseCatalog normalizes a model list response.
 func parseCatalog(body []byte) ([]CatalogModel, error) {
 	var scenes map[string][]catalogEntry
@@ -330,7 +339,35 @@ func parseCatalog(body []byte) ([]CatalogModel, error) {
 		return nil, fmt.Errorf("qoder: model catalog returned no enabled models")
 	}
 
+	markAmbiguousNames(models)
+
 	return models, nil
+}
+
+// markAmbiguousNames flags every model whose display name is shared with
+// another model, compared case-insensitively as resolution does.
+//
+// Dedup by key does not catch this: two distinct keys can advertise the same
+// display name. Marking both keeps lookup deterministic without paying for a
+// sort on every request.
+func markAmbiguousNames(models []CatalogModel) {
+	counts := make(map[string]int, len(models))
+
+	for i := range models {
+		name := strings.ToLower(models[i].DisplayName)
+		if name == "" {
+			continue
+		}
+
+		counts[name]++
+	}
+
+	for i := range models {
+		name := strings.ToLower(models[i].DisplayName)
+		if name != "" && counts[name] > 1 {
+			models[i].NameAmbiguous = true
+		}
+	}
 }
 
 // normalizeCatalogEntry turns one raw entry into a catalog model.

@@ -414,12 +414,17 @@ func (f *ModelFetcher) fetchQoderModels(
 	// the display name is what a client is shown. The upstream routes an unknown
 	// code to its default pool instead of rejecting it, so the transformer
 	// resolves either spelling back to the key before the request goes out.
+	//
+	// A display name shared by several models is left out: it cannot identify a
+	// model, and offering it would advertise a code that is refused when called.
+	// The key of every such model is still listed.
 	identifiers := make([]ModelIdentify, 0, len(models)*2)
 
 	for _, model := range models {
 		identifiers = append(identifiers, ModelIdentify{ID: model.ID})
 
-		if name := model.DisplayName; name != "" && name != model.ID {
+		name := model.DisplayName
+		if name != "" && name != model.ID && !model.NameAmbiguous {
 			identifiers = append(identifiers, ModelIdentify{ID: name})
 		}
 	}

@@ -192,20 +192,18 @@ func (t *OutboundTransformer) TransformRequest(ctx context.Context, llmReq *llm.
 	var (
 		model    *CatalogModel
 		modelKey = llmReq.Model
-		resolved = false
 	)
 
 	if models != nil {
-		found, ok := resolveCatalogModel(models, llmReq.Model)
-		if !ok {
+		found, err := resolveCatalogModel(models, llmReq.Model)
+		if err != nil {
 			// The upstream answers an unknown model code with the default pool
 			// instead of an error, so a typo would silently bill another model.
-			return nil, fmt.Errorf("qoder: model %q is not in the gateway catalog", llmReq.Model)
+			return nil, err
 		}
 
 		model = &found
 		modelKey = found.ID
-		resolved = true
 	}
 
 	task := t.tasks.resolve(credentialID, modelKey, openingUserText(oaiReq))
@@ -214,8 +212,6 @@ func (t *OutboundTransformer) TransformRequest(ctx context.Context, llmReq *llm.
 	if err != nil {
 		return nil, err
 	}
-
-	_ = resolved
 
 	// The gateway's Encode=1 route expects the whole body in Qoder's custom Base64,
 	// and the COSY signature covers the encoded bytes.

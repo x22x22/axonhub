@@ -1,6 +1,7 @@
 package qoder
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/looplj/axonhub/llm/transformer/openai"
@@ -42,26 +43,130 @@ func TestResolveCatalogModelByKeyAndDisplayName(t *testing.T) {
 	for _, tc := range []struct {
 		requested string
 		wantKey   string
-		wantOK    bool
+		wantErr   error
 	}{
-		{"dfmodel", "dfmodel", true},
-		{"DeepSeek-Flash", "dfmodel", true},
-		{"deepseek-flash", "dfmodel", true},
-		{"dmodel", "dmodel", true},
-		{"DeepSeek-V4-Pro", "dmodel", true},
-		{"auto", "auto", true},
-		{"Auto", "auto", true},
-		{"DeepSeek-V4", "", false},
-		{"", "", false},
+		{"dfmodel", "dfmodel", nil},
+		{"DeepSeek-Flash", "dfmodel", nil},
+		{"deepseek-flash", "dfmodel", nil},
+		{"dmodel", "dmodel", nil},
+		{"DeepSeek-V4-Pro", "dmodel", nil},
+		{"auto", "auto", nil},
+		{"Auto", "auto", nil},
+		{"DeepSeek-V4", "", errModelNotFound},
+		{"", "", errModelNotFound},
 	} {
-		model, ok := resolveCatalogModel(models, tc.requested)
-		if ok != tc.wantOK {
-			t.Errorf("resolve(%q) ok = %v, want %v", tc.requested, ok, tc.wantOK)
+		model, err := resolveCatalogModel(models, tc.requested)
+
+		if tc.wantErr != nil {
+			if !errors.Is(err, tc.wantErr) {
+				t.Errorf("resolve(%q) err = %v, want %v", tc.requested, err, tc.wantErr)
+			}
+
 			continue
 		}
 
-		if ok && model.ID != tc.wantKey {
+		if err != nil {
+			t.Errorf("resolve(%q) unexpected error: %v", tc.requested, err)
+			continue
+		}
+
+		if model.ID != tc.wantKey {
 			t.Errorf("resolve(%q) = %q, want %q", tc.requested, model.ID, tc.wantKey)
+		}
+	}
+}
+
+// A display name shared by several models must be refused rather than resolved
+// to whichever entry map iteration reaches first.
+func TestResolveCatalogModelRejectsAmbiguousName(t *testing.T) {
+	models := map[string]CatalogModel{
+		"key_a": {ID: "key_a", DisplayName: "Same-Name", NameAmbiguous: true},
+		"key_b": {ID: "key_b", DisplayName: "Same-Name", NameAmbiguous: true},
+	}
+
+	// Repeated because map iteration order is random: any run that resolved to a
+	// model would prove the lookup is non-deterministic.
+	for i := 0; i < 200; i++ {
+		model, err := resolveCatalogModel(models, "Same-Name")
+		if !errors.Is(err, errAmbiguousModelName) {
+			t.Fatalf("iteration %d: err = %v, want errAmbiguousModelName (got model %q)", i, err, model.ID)
+		}
+	}
+
+	// The keys of both models still resolve, so neither becomes unreachable.
+	for _, key := range []string{"key_a", "key_b"} {
+		model, err := resolveCatalogModel(models, key)
+		if err != nil {
+			t.Errorf("resolve(%q) unexpected error: %v", key, err)
+			continue
+		}
+
+		if model.ID != key {
+			t.Errorf("resolve(%q) = %q, want itself", key, model.ID)
+		}
+	}
+}
+
+// A key that collides with another model's display name must keep resolving to
+// the key: key lookup is exact and takes precedence over the name scan.
+func TestResolveCatalogModelKeyWinsOverName(t *testing.T) {
+	models := map[string]CatalogModel{
+		"real-key":  {ID: "real-key", DisplayName: "other-key"},
+		"other-key": {ID: "other-key", DisplayName: "Some Model"},
+	}
+
+	model, err := resolveCatalogModel(models, "other-key")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if model.ID != "other-key" {
+		t.Errorf("resolved to %q, want the key itself", model.ID)
+	}
+}
+
+func TestMarkAmbiguousNames(t *testing.T) {
+	payload := []byte(`{"assistant":[
+	  {"key":"key_a","enable":true,"display_name":"Shared"},
+	  {"key":"key_b","enable":true,"display_name":"SHARED"},
+	  {"key":"key_c","enable":true,"display_name":"Unique"}
+	]}`)
+
+	models, err := parseCatalog(payload)
+	if err != nil {
+		t.Fatalf("parseCatalog returned error: %v", err)
+	}
+
+	byID := map[string]CatalogModel{}
+	for _, model := range models {
+		byID[model.ID] = model
+	}
+
+	for _, id := range []string{"key_a", "key_b"} {
+		if !byID[id].NameAmbiguous {
+			t.Errorf("%s must be marked ambiguous (case-insensitive collision)", id)
+		}
+	}
+
+	if byID["key_c"].NameAmbiguous {
+		t.Error("key_c must not be marked ambiguous")
+	}
+}
+
+func TestParseCatalogKeepsDistinctModels(t *testing.T) {
+	payload := []byte(`{"assistant":[
+	  {"key":"dfmodel","enable":true,"display_name":"DeepSeek-Flash"},
+	  {"key":"dmodel","enable":true,"display_name":"DeepSeek-V4-Pro"}
+	]}`)
+
+	models, err := parseCatalog(payload)
+	if err != nil {
+		t.Fatalf("parseCatalog returned error: %v", err)
+	}
+
+	for _, model := range models {
+		if model.NameAmbiguous {
+			t.Errorf("%s must not be marked ambiguous", model.ID)
 		}
 	}
 }
@@ -92,10 +197,7 @@ func TestResolveEffort(t *testing.T) {
 		{"model without tiers keeps none", auto, "none", "none", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			effort, enabled, ok := tc.model.ResolveEffort(tc.requested)
-			if !ok {
-				t.Fatal("ResolveEffort must always resolve")
-			}
+			effort, enabled := tc.model.ResolveEffort(tc.requested)
 
 			if effort != tc.wantEffort {
 				t.Errorf("effort = %q, want %q", effort, tc.wantEffort)

@@ -177,7 +177,7 @@ func buildRequestBody(oaiReq *openai.Request, model *CatalogModel, task taskIden
 
 	if effort := oaiReq.ReasoningEffort; effort != "" {
 		if model != nil {
-			mapped, enabled, _ := model.ResolveEffort(effort)
+			mapped, enabled := model.ResolveEffort(effort)
 			isReasoning = enabled
 			parameters["reasoning_effort"] = mapped
 		} else {
