@@ -90,6 +90,11 @@ type CreateUsageLogParams struct {
 	Source        usagelog.Source
 	Format        string
 	APIKeyID      *int
+
+	// SkipCostCalculation omits the channel price lookup for traffic that has no
+	// channel, such as the Qoder gateway endpoint. Without it every such row would
+	// log a "channel not enabled for cost calculation" warning.
+	SkipCostCalculation bool
 }
 
 // CreateUsageLog creates a new usage log record from LLM response usage data.
@@ -136,14 +141,17 @@ func (s *UsageLogService) CreateUsageLog(ctx context.Context, params CreateUsage
 			SetCompletionRejectedPredictionTokens(params.Usage.CompletionTokensDetails.RejectedPredictionTokens)
 	}
 
-	// Calculate cost if price is configured
+	// Calculate cost if price is configured. Traffic without a channel skips the
+	// lookup entirely instead of logging a warning for a channel that cannot exist.
 	var (
 		totalCost        *float64
 		costItems        []objects.CostItem
 		priceReferenceID string
 	)
 
-	costItems, totalCost, priceReferenceID = s.computeUsageCost(ctx, params.ChannelID, params.ActualModelID, params.Usage)
+	if !params.SkipCostCalculation {
+		costItems, totalCost, priceReferenceID = s.computeUsageCost(ctx, params.ChannelID, params.ActualModelID, params.Usage)
+	}
 
 	mut = mut.
 		SetNillableTotalCost(totalCost).

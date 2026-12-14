@@ -22,5 +22,6 @@ var Module = fx.Module("api",
 	fx.Provide(NewCopilotHandlers),
 	fx.Provide(NewRequestContentHandlers),
 	fx.Provide(NewRequestPreviewHandlers),
+	fx.Provide(NewQoderGatewayHandlers),
 	fx.Invoke(initLogger),
 )

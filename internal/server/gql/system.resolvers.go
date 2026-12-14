@@ -252,6 +252,56 @@ func (r *mutationResolver) ClearCache(ctx context.Context, input ClearCacheInput
 	}, nil
 }
 
+// UpdateQoderGatewaySettings is the resolver for the updateQoderGatewaySettings field.
+func (r *mutationResolver) UpdateQoderGatewaySettings(ctx context.Context, input UpdateQoderGatewaySettingsInput) (bool, error) {
+	settings := biz.QoderGatewaySettings{
+		Enabled:            input.Enabled,
+		Domains:            input.Domains,
+		Upstream:           input.Upstream,
+		AllowOptionalPaths: lo.FromPtr(input.AllowOptionalPaths),
+	}
+
+	// An omitted key keeps the stored value, so the UI can save the other fields
+	// without re-entering the official Qoder key.
+	if input.UpstreamKey != nil {
+		settings.UpstreamKey = *input.UpstreamKey
+	}
+
+	if input.TokenSecret != nil {
+		settings.TokenSecret = *input.TokenSecret
+	}
+
+	if _, err := r.systemService.SetQoderGatewaySettings(ctx, settings); err != nil {
+		return false, fmt.Errorf("failed to update qoder gateway settings: %w", err)
+	}
+
+	return true, nil
+}
+
+// HasUpstreamKey is the resolver for the hasUpstreamKey field.
+//
+// The official Qoder key itself is never returned to the client.
+func (r *qoderGatewaySettingsResolver) HasUpstreamKey(ctx context.Context, obj *biz.QoderGatewaySettings) (bool, error) {
+	return obj.UpstreamKey != "", nil
+}
+
+// HasTokenSecret is the resolver for the hasTokenSecret field.
+//
+// The signing secret itself is never returned to the client.
+func (r *qoderGatewaySettingsResolver) HasTokenSecret(ctx context.Context, obj *biz.QoderGatewaySettings) (bool, error) {
+	return obj.TokenSecret != "", nil
+}
+
+// InputTokens is the resolver for the inputTokens field.
+func (r *qoderGatewayUsageStatResolver) InputTokens(ctx context.Context, obj *biz.QoderGatewayUsageStat) (int, error) {
+	return int(obj.PromptTokens), nil
+}
+
+// OutputTokens is the resolver for the outputTokens field.
+func (r *qoderGatewayUsageStatResolver) OutputTokens(ctx context.Context, obj *biz.QoderGatewayUsageStat) (int, error) {
+	return int(obj.CompletionTokens), nil
+}
+
 // SystemStatus is the resolver for the systemStatus field.
 func (r *queryResolver) SystemStatus(ctx context.Context) (*SystemStatus, error) {
 	isInitialized, err := r.systemService.IsInitialized(ctx)
@@ -456,3 +506,36 @@ func (r *queryResolver) GetCacheDiagnostics(ctx context.Context, input *GetCache
 		Targets:  normalizeDiagnosticsTargets(targets),
 	}, nil
 }
+
+// QoderGatewaySettings is the resolver for the qoderGatewaySettings field.
+func (r *queryResolver) QoderGatewaySettings(ctx context.Context) (*biz.QoderGatewaySettings, error) {
+	settings, err := r.systemService.QoderGatewaySettings(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get qoder gateway settings: %w", err)
+	}
+
+	return settings, nil
+}
+
+// QoderGatewayUsage is the resolver for the qoderGatewayUsage field.
+func (r *queryResolver) QoderGatewayUsage(ctx context.Context) ([]*biz.QoderGatewayUsageStat, error) {
+	stats, err := r.usageLogService.QoderGatewayUsageStats(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get qoder gateway usage: %w", err)
+	}
+
+	return lo.ToSlicePtr(stats), nil
+}
+
+// QoderGatewaySettings returns QoderGatewaySettingsResolver implementation.
+func (r *Resolver) QoderGatewaySettings() QoderGatewaySettingsResolver {
+	return &qoderGatewaySettingsResolver{r}
+}
+
+// QoderGatewayUsageStat returns QoderGatewayUsageStatResolver implementation.
+func (r *Resolver) QoderGatewayUsageStat() QoderGatewayUsageStatResolver {
+	return &qoderGatewayUsageStatResolver{r}
+}
+
+type qoderGatewaySettingsResolver struct{ *Resolver }
+type qoderGatewayUsageStatResolver struct{ *Resolver }

@@ -56,6 +56,15 @@ func AccessLog() gin.HandlerFunc {
 			fields = append(fields, log.Strings("errors", errMsgs))
 		}
 
+		// A handler can mark a 4xx as the intended protocol answer (for example the
+		// Qoder gateway refusing an optional endpoint). Keep it out of the error
+		// stream unless the request also recorded errors.
+		if _, expected := c.Get(contexts.GinKeyExpectedClientError); expected && len(errMsgs) == 0 {
+			log.Info(ctx, "[ACCESS]", fields...)
+
+			return
+		}
+
 		log.Error(ctx, "[ACCESS]", fields...)
 	}
 }

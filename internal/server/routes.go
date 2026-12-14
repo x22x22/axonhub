@@ -36,6 +36,7 @@ type Handlers struct {
 	Copilot        *api.CopilotHandlers
 	RequestContent *api.RequestContentHandlers
 	RequestPreview *api.RequestPreviewHandlers
+	QoderGateway   *api.QoderGatewayHandlers
 }
 
 type Services struct {
@@ -54,6 +55,14 @@ func SetupRoutes(server *Server, handlers Handlers, client *ent.Client, services
 	server.Use(middleware.WithEntClient(client))
 	server.Use(middleware.WithLoggingTracing(server.Config.Trace))
 	server.Use(middleware.WithMetrics())
+
+	// The Qoder CLI cannot be pointed at a path prefix, so the Qoder endpoint claims
+	// whole Hosts instead. It is registered after the shared middleware (so Qoder
+	// traffic still gets access logs, metrics and tracing) and before every route
+	// group, so a claimed Host never reaches the other APIs or the SPA fallback.
+	if handlers.QoderGateway != nil {
+		server.Use(handlers.QoderGateway.Middleware())
+	}
 
 	// Setup CORS middleware at server level if enabled
 	if server.Config.CORS.Enabled {

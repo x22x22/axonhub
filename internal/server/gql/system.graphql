@@ -364,3 +364,41 @@ extend type Query {
 extend type Mutation {
   clearCache(input: ClearCacheInput!): ClearCachePayload!
 }
+
+type QoderGatewaySettings {
+  enabled: Boolean!
+  domains: [String!]!
+  upstream: String!
+  hasUpstreamKey: Boolean!
+  hasTokenSecret: Boolean!
+  allowOptionalPaths: Boolean!
+}
+
+input UpdateQoderGatewaySettingsInput {
+  enabled: Boolean!
+  domains: [String!]!
+  upstream: String!
+  upstreamKey: String
+  tokenSecret: String
+  allowOptionalPaths: Boolean
+}
+
+type QoderGatewayUsageStat {
+  apiKeyId: Int!
+  apiKeyName: String!
+  requests: Int!
+  inputTokens: Int!
+  outputTokens: Int!
+  cachedTokens: Int!
+  reasoningTokens: Int!
+  totalTokens: Int!
+}
+
+extend type Mutation {
+  updateQoderGatewaySettings(input: UpdateQoderGatewaySettingsInput!): Boolean!
+}
+
+extend type Query {
+  qoderGatewaySettings: QoderGatewaySettings!
+  qoderGatewayUsage: [QoderGatewayUsageStat!]!
+}

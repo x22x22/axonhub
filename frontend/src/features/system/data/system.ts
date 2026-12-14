@@ -1377,3 +1377,123 @@ export function useUpdateUserAgentPassThroughSettings() {
     },
   });
 }
+
+// Qoder Gateway Settings
+export interface QoderGatewaySettings {
+  enabled: boolean;
+  domains: string[];
+  upstream: string;
+  hasUpstreamKey: boolean;
+  hasTokenSecret: boolean;
+  allowOptionalPaths: boolean;
+}
+
+export interface UpdateQoderGatewaySettingsInput {
+  enabled: boolean;
+  domains: string[];
+  upstream: string;
+  upstreamKey?: string;
+  tokenSecret?: string;
+  allowOptionalPaths?: boolean;
+}
+
+export interface QoderGatewayUsageStat {
+  apiKeyId: number;
+  apiKeyName: string;
+  requests: number;
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens: number;
+  reasoningTokens: number;
+  totalTokens: number;
+}
+
+const QODER_GATEWAY_SETTINGS_QUERY = `
+  query QoderGatewaySettings {
+    qoderGatewaySettings {
+      enabled
+      domains
+      upstream
+      hasUpstreamKey
+      hasTokenSecret
+      allowOptionalPaths
+    }
+  }
+`;
+
+const UPDATE_QODER_GATEWAY_SETTINGS_MUTATION = `
+  mutation UpdateQoderGatewaySettings($input: UpdateQoderGatewaySettingsInput!) {
+    updateQoderGatewaySettings(input: $input)
+  }
+`;
+
+const QODER_GATEWAY_USAGE_QUERY = `
+  query QoderGatewayUsage {
+    qoderGatewayUsage {
+      apiKeyId
+      apiKeyName
+      requests
+      inputTokens
+      outputTokens
+      cachedTokens
+      reasoningTokens
+      totalTokens
+    }
+  }
+`;
+
+export function useQoderGatewaySettings() {
+  const { handleError } = useErrorHandler();
+
+  return useQuery({
+    queryKey: ['qoderGatewaySettings'],
+    queryFn: async () => {
+      try {
+        const data = await graphqlRequest<{ qoderGatewaySettings: QoderGatewaySettings }>(QODER_GATEWAY_SETTINGS_QUERY);
+        return data.qoderGatewaySettings;
+      } catch (error) {
+        handleError(error, i18n.t('common.errors.internalServerError'));
+        throw error;
+      }
+    },
+  });
+}
+
+export function useUpdateQoderGatewaySettings() {
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: async (input: UpdateQoderGatewaySettingsInput) => {
+      const data = await graphqlRequest<{ updateQoderGatewaySettings: boolean }>(
+        UPDATE_QODER_GATEWAY_SETTINGS_MUTATION,
+        { input }
+      );
+      return data.updateQoderGatewaySettings;
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['qoderGatewaySettings'] });
+      queryClient.invalidateQueries({ queryKey: ['qoderGatewayUsage'] });
+      toast.success(i18n.t('common.success.systemUpdated'));
+    },
+    onError: () => {
+      toast.error(i18n.t('common.errors.systemUpdateFailed'));
+    },
+  });
+}
+
+export function useQoderGatewayUsage() {
+  const { handleError } = useErrorHandler();
+
+  return useQuery({
+    queryKey: ['qoderGatewayUsage'],
+    queryFn: async () => {
+      try {
+        const data = await graphqlRequest<{ qoderGatewayUsage: QoderGatewayUsageStat[] }>(QODER_GATEWAY_USAGE_QUERY);
+        return data.qoderGatewayUsage;
+      } catch (error) {
+        handleError(error, i18n.t('common.errors.internalServerError'));
+        throw error;
+      }
+    },
+  });
+}
