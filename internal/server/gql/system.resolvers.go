@@ -254,6 +254,10 @@ func (r *mutationResolver) ClearCache(ctx context.Context, input ClearCacheInput
 
 // UpdateQoderGatewaySettings is the resolver for the updateQoderGatewaySettings field.
 func (r *mutationResolver) UpdateQoderGatewaySettings(ctx context.Context, input UpdateQoderGatewaySettingsInput) (bool, error) {
+	if err := authz.RequireScope(ctx, scopes.ScopeWriteSettings); err != nil {
+		return false, err
+	}
+
 	settings := biz.QoderGatewaySettings{
 		Enabled:            input.Enabled,
 		Domains:            input.Domains,
@@ -508,7 +512,15 @@ func (r *queryResolver) GetCacheDiagnostics(ctx context.Context, input *GetCache
 }
 
 // QoderGatewaySettings is the resolver for the qoderGatewaySettings field.
+//
+// The underlying service reads with a system bypass, so the scope must be enforced
+// here: the settings expose the gateway domains and the upstream, which a plain
+// project member must not see.
 func (r *queryResolver) QoderGatewaySettings(ctx context.Context) (*biz.QoderGatewaySettings, error) {
+	if err := authz.RequireScope(ctx, scopes.ScopeReadSettings); err != nil {
+		return nil, err
+	}
+
 	settings, err := r.systemService.QoderGatewaySettings(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get qoder gateway settings: %w", err)
@@ -518,8 +530,27 @@ func (r *queryResolver) QoderGatewaySettings(ctx context.Context) (*biz.QoderGat
 }
 
 // QoderGatewayUsage is the resolver for the qoderGatewayUsage field.
+//
+// The aggregation runs with a system bypass, so the scope is enforced here and a
+// non-owner is restricted to the current project.
 func (r *queryResolver) QoderGatewayUsage(ctx context.Context) ([]*biz.QoderGatewayUsageStat, error) {
-	stats, err := r.usageLogService.QoderGatewayUsageStats(ctx)
+	if err := authz.RequireScope(ctx, scopes.ScopeReadDashboard); err != nil {
+		return nil, err
+	}
+
+	projectID := 0
+
+	user, ok := contexts.GetUser(ctx)
+	if !ok || user == nil || !user.IsOwner {
+		current, hasProject := contexts.GetProjectID(ctx)
+		if !hasProject {
+			return nil, fmt.Errorf("failed to get qoder gateway usage: no project in context")
+		}
+
+		projectID = current
+	}
+
+	stats, err := r.usageLogService.QoderGatewayUsageStats(ctx, projectID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get qoder gateway usage: %w", err)
 	}

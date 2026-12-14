@@ -23,8 +23,8 @@ func newTestQoderHandlers(t *testing.T, domains []string, secret string) *QoderG
 	for _, domain := range domains {
 		exact[domain] = struct{}{}
 
-		if !strings.Contains(domain, ":") {
-			bare[domain] = struct{}{}
+		if name, port := splitHostPort(domain); port == "" {
+			bare[name] = struct{}{}
 		}
 	}
 
@@ -36,7 +36,12 @@ func newTestQoderHandlers(t *testing.T, domains []string, secret string) *QoderG
 }
 
 func TestQoderGatewayHandlers_HostMatches(t *testing.T) {
-	h := newTestQoderHandlers(t, []string{"qoder-gw.example.com", "qoder-gw2.example.com:8443"}, "secret")
+	h := newTestQoderHandlers(t, []string{
+		"qoder-gw.example.com",
+		"qoder-gw2.example.com:8443",
+		"[2001:db8::1]",
+		"[2001:db8::2]:9443",
+	}, "secret")
 
 	cases := []struct {
 		host string
@@ -49,11 +54,75 @@ func TestQoderGatewayHandlers_HostMatches(t *testing.T) {
 		{"qoder-gw2.example.com", false},
 		{"qoder-gw2.example.com:9000", false},
 		{"api.example.com", false},
+		// A bare IPv6 entry matches any port; a bracketed entry with a port matches
+		// only that port. Neither may be truncated at the address' own colons.
+		{"[2001:db8::1]", true},
+		{"[2001:db8::1]:8090", true},
+		{"[2001:db8::2]:9443", true},
+		{"[2001:db8::2]", false},
+		{"[2001:db8::2]:9000", false},
+		{"2001:db8::1", false},
 		{"", false},
 	}
 
 	for _, tc := range cases {
 		require.Equal(t, tc.want, h.hostMatches(tc.host), "host %q", tc.host)
+	}
+}
+
+func TestSplitHostPort(t *testing.T) {
+	cases := []struct {
+		host     string
+		wantName string
+		wantPort string
+	}{
+		{"example.com", "example.com", ""},
+		{"example.com:8090", "example.com", "8090"},
+		{"[2001:db8::1]", "[2001:db8::1]", ""},
+		{"[2001:db8::1]:8090", "[2001:db8::1]", "8090"},
+		{"2001:db8::1", "2001:db8::1", ""},
+		{"", "", ""},
+	}
+
+	for _, tc := range cases {
+		name, port := splitHostPort(tc.host)
+		require.Equal(t, tc.wantName, name, "name of %q", tc.host)
+		require.Equal(t, tc.wantPort, port, "port of %q", tc.host)
+	}
+}
+
+// TestQoderPathAllowed pins the proxied surface: a valid token must not turn the
+// gateway into a relay for the whole upstream API.
+func TestQoderPathAllowed(t *testing.T) {
+	cases := []struct {
+		path          string
+		allowOptional bool
+		want          bool
+	}{
+		{QoderModelListPath, false, true},
+		{QoderChatPath, false, true},
+		{QoderFinishPath, false, true},
+		// The exchange is dispatched before this check, so it is never reached here.
+		{QoderExchangePath, false, false},
+		{"/jarv/api/v1/endpoints/public/encoded", false, false},
+		{"/jarv/api/v1/endpoints/public/encoded", true, true},
+		{"/ide-text/latest", false, false},
+		{"/ide-text/latest", true, true},
+		// Anything outside the two lists is never proxied, with or without a token.
+		{"/api/v1/userinfo", true, false},
+		{"/api/v1/jobToken/exchange", true, false},
+		{"/sash/api/v1/anything", true, false},
+		{"/apphub/api/v1/anything", true, false},
+		{"/otel/v1/logs", true, false},
+		{"/admin/graphql", true, false},
+		{"/v1/chat/completions", true, false},
+		{"/", true, false},
+		{"", true, false},
+	}
+
+	for _, tc := range cases {
+		require.Equal(t, tc.want, qoderPathAllowed(tc.path, tc.allowOptional),
+			"path %q allowOptional=%v", tc.path, tc.allowOptional)
 	}
 }
 

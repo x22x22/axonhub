@@ -19,6 +19,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/looplj/axonhub/internal/contexts"
 	"github.com/looplj/axonhub/internal/log"
@@ -64,6 +65,14 @@ const (
 	qoderUpstreamTokenMargin = 5 * time.Minute
 	qoderSettingsTTL         = 3 * time.Second
 	qoderMaxScanLineBytes    = 4 << 20
+	// qoderSettingsFailureLogInterval bounds how often a settings read failure is
+	// logged, because the middleware runs on every gateway request.
+	qoderSettingsFailureLogInterval = 30 * time.Second
+	// qoderUpstreamTokenTimeout bounds the upstream token exchange. It uses its own
+	// client so the long-lived SSE client keeps no global timeout.
+	qoderUpstreamTokenTimeout = 15 * time.Second
+	// qoderSettingsLoadTimeout bounds the settings read shared by concurrent requests.
+	qoderSettingsLoadTimeout = 5 * time.Second
 )
 
 // hopByHopHeaders are per-connection headers and must not be forwarded.
@@ -134,6 +143,8 @@ type QoderGatewayHandlers struct {
 	auth      *biz.AuthService
 	usageLogs *biz.UsageLogService
 	client    *http.Client
+	// tokenClient has its own timeout: the streaming client must not have one.
+	tokenClient *http.Client
 
 	settingsMu  sync.RWMutex
 	settings    *biz.QoderGatewaySettings
@@ -143,11 +154,18 @@ type QoderGatewayHandlers struct {
 	bareHosts   map[string]struct{}
 	tokenSecret string
 	upstreamKey string
+	// settingsGroup collapses concurrent cache-miss refreshes into one read.
+	settingsGroup singleflight.Group
 
 	tokenMu    sync.Mutex
 	tokenCache string
 	tokenExp   time.Time
 	tokenKey   string
+	tokenGroup singleflight.Group
+
+	failureMu          sync.Mutex
+	lastFailureAt      time.Time
+	suppressedFailures int
 }
 
 // NewQoderGatewayHandlers builds the endpoint handler.
@@ -165,6 +183,10 @@ func NewQoderGatewayHandlers(system *biz.SystemService, auth *biz.AuthService, u
 		usageLogs: usageLogs,
 		// No client timeout: the chat route is a long-lived SSE stream.
 		client: &http.Client{Transport: transport},
+		tokenClient: &http.Client{
+			Transport: transport,
+			Timeout:   qoderUpstreamTokenTimeout,
+		},
 	}
 }
 
@@ -176,8 +198,12 @@ func (h *QoderGatewayHandlers) Middleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		settings, upstream, err := h.currentSettings(c.Request.Context())
 		if err != nil {
-			log.Error(c.Request.Context(), "qoder gateway: failed to load settings", zap.Error(err))
-			c.AbortWithStatus(http.StatusNotFound)
+			// This middleware runs on every request of the whole gateway, so a
+			// settings read failure must never abort unrelated traffic. A claimed
+			// Host then falls through to the regular routes instead of being served
+			// as Qoder, which is a visible misroute but not an outage.
+			h.logSettingsFailure(c.Request.Context(), err)
+			c.Next()
 
 			return
 		}
@@ -193,8 +219,36 @@ func (h *QoderGatewayHandlers) Middleware() gin.HandlerFunc {
 	}
 }
 
+// logSettingsFailure rate-limits the settings read failure log so a database outage
+// cannot flood the error stream with one line per request.
+func (h *QoderGatewayHandlers) logSettingsFailure(ctx context.Context, err error) {
+	h.failureMu.Lock()
+
+	now := time.Now()
+	shouldLog := now.Sub(h.lastFailureAt) >= qoderSettingsFailureLogInterval
+	if shouldLog {
+		h.lastFailureAt = now
+		h.suppressedFailures = 0
+	} else {
+		h.suppressedFailures++
+	}
+
+	suppressed := h.suppressedFailures
+	h.failureMu.Unlock()
+
+	if !shouldLog {
+		return
+	}
+
+	log.Error(ctx, "qoder gateway: failed to load settings; passing requests through",
+		zap.Error(err), zap.Int("suppressed_since_last", suppressed))
+}
+
 // currentSettings returns the cached settings and parsed upstream, refreshing them at
 // most once per qoderSettingsTTL so a UI change takes effect without a restart.
+//
+// The refresh goes through singleflight so a burst of concurrent requests that all
+// miss the cache produces one database read instead of one per request.
 func (h *QoderGatewayHandlers) currentSettings(ctx context.Context) (*biz.QoderGatewaySettings, *url.URL, error) {
 	h.settingsMu.RLock()
 	cached := h.settings
@@ -206,9 +260,53 @@ func (h *QoderGatewayHandlers) currentSettings(ctx context.Context) (*biz.QoderG
 		return cached, upstream, nil
 	}
 
-	settings, err := h.system.QoderGatewaySettings(ctx)
+	value, err, _ := h.settingsGroup.Do("settings", func() (any, error) {
+		// Another caller may have refreshed while this one waited for the group.
+		h.settingsMu.RLock()
+		stillFresh := h.settings != nil && time.Since(h.settingsAt) < qoderSettingsTTL
+		h.settingsMu.RUnlock()
+
+		if stillFresh {
+			return nil, nil
+		}
+
+		return h.refreshSettings(ctx)
+	})
 	if err != nil {
 		return nil, nil, err
+	}
+
+	if value == nil {
+		h.settingsMu.RLock()
+		defer h.settingsMu.RUnlock()
+
+		return h.settings, h.upstream, nil
+	}
+
+	refreshed, _ := value.(*biz.QoderGatewaySettings)
+
+	return refreshed, h.currentUpstream(), nil
+}
+
+// currentUpstream returns the parsed upstream of the cached settings.
+func (h *QoderGatewayHandlers) currentUpstream() *url.URL {
+	h.settingsMu.RLock()
+	defer h.settingsMu.RUnlock()
+
+	return h.upstream
+}
+
+// refreshSettings loads the settings from the store and replaces the cached view.
+//
+// The read runs on a context detached from the caller and bounded by its own
+// timeout, so one client disconnecting cannot fail the refresh shared by others.
+func (h *QoderGatewayHandlers) refreshSettings(callerCtx context.Context) (*biz.QoderGatewaySettings, error) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(callerCtx), qoderSettingsLoadTimeout)
+	defer cancel()
+
+	settings, err := h.system.QoderGatewaySettings(ctx)
+	if err != nil {
+		return nil, err
 	}
 
 	if !settings.Enabled || len(settings.Domains) == 0 {
@@ -220,12 +318,12 @@ func (h *QoderGatewayHandlers) currentSettings(ctx context.Context) (*biz.QoderG
 		h.bareHosts = nil
 		h.settingsMu.Unlock()
 
-		return settings, nil, nil
+		return settings, nil
 	}
 
 	parsed, err := url.Parse(settings.Upstream)
 	if err != nil {
-		return nil, nil, fmt.Errorf("qoder gateway: invalid upstream %q: %w", settings.Upstream, err)
+		return nil, fmt.Errorf("qoder gateway: invalid upstream %q: %w", settings.Upstream, err)
 	}
 
 	exact := make(map[string]struct{}, len(settings.Domains))
@@ -239,11 +337,11 @@ func (h *QoderGatewayHandlers) currentSettings(ctx context.Context) (*biz.QoderG
 
 		exact[domain] = struct{}{}
 
-		if idx := strings.LastIndex(domain, ":"); idx > 0 {
-			continue
+		// An entry with a port matches only that exact host:port; a bare host
+		// matches any port of that host.
+		if name, port := splitHostPort(domain); port == "" {
+			bare[name] = struct{}{}
 		}
-
-		bare[domain] = struct{}{}
 	}
 
 	h.settingsMu.Lock()
@@ -256,7 +354,33 @@ func (h *QoderGatewayHandlers) currentSettings(ctx context.Context) (*biz.QoderG
 	h.upstreamKey = settings.UpstreamKey
 	h.settingsMu.Unlock()
 
-	return settings, parsed, nil
+	return settings, nil
+}
+
+// splitHostPort splits a request Host into its name and port.
+//
+// A bracketed IPv6 literal such as [::1]:8090 is handled explicitly; a bare IPv6
+// literal without a port is returned as the name so it is not truncated at its own
+// colons.
+func splitHostPort(host string) (name, port string) {
+	if strings.HasPrefix(host, "[") {
+		if end := strings.LastIndex(host, "]"); end >= 0 {
+			name = host[:end+1]
+			if rest := host[end+1:]; strings.HasPrefix(rest, ":") {
+				port = rest[1:]
+			}
+
+			return name, port
+		}
+
+		return host, ""
+	}
+
+	if idx := strings.LastIndex(host, ":"); idx > 0 && !strings.Contains(host[:idx], ":") {
+		return host[:idx], host[idx+1:]
+	}
+
+	return host, ""
 }
 
 // hostMatches reports whether the request Host belongs to a configured domain.
@@ -276,9 +400,12 @@ func (h *QoderGatewayHandlers) hostMatches(requestHost string) bool {
 		return true
 	}
 
-	name := host
-	if idx := strings.LastIndex(host, ":"); idx > 0 {
-		name = host[:idx]
+	name, port := splitHostPort(host)
+	if port == "" {
+		// A request without a port can only match a bare configured entry.
+		_, ok := h.bareHosts[host]
+
+		return ok
 	}
 
 	_, ok := h.bareHosts[name]
@@ -292,6 +419,17 @@ func (h *QoderGatewayHandlers) serve(c *gin.Context, settings *biz.QoderGatewayS
 
 	if c.Request.Method == http.MethodPost && path == QoderExchangePath {
 		h.exchange(c)
+
+		return
+	}
+
+	// Only the endpoints the CLI actually needs are proxied. Without this check a
+	// valid token would turn the gateway into an open relay to the whole upstream
+	// API surface, billed to the official key.
+	if !qoderPathAllowed(path, settings.AllowOptionalPaths) {
+		c.Set(contexts.GinKeyExpectedClientError, true)
+		h.writeError(c, http.StatusForbidden, "ENDPOINT_NOT_PROXIED",
+			"this qoder endpoint is not proxied by the gateway")
 
 		return
 	}
@@ -322,18 +460,26 @@ func (h *QoderGatewayHandlers) serve(c *gin.Context, settings *biz.QoderGatewayS
 		return
 	}
 
-	if _, ok := qoderOptionalPaths[path]; ok && settings.AllowOptionalPaths {
-		h.proxy(c, settings, upstream, qoderIdentity{})
+	// An allowed path without a token is an optional endpoint: the CLI probes those
+	// before it has a session, so they are proxied anonymously.
+	h.proxy(c, settings, upstream, qoderIdentity{})
+}
 
-		return
+// qoderPathAllowed reports whether the gateway forwards this path at all.
+//
+// Session paths always are; optional paths only when the operator enabled them.
+func qoderPathAllowed(path string, allowOptional bool) bool {
+	if _, ok := qoderSessionPaths[path]; ok {
+		return true
 	}
 
-	// Refusing an optional endpoint is the configured behaviour, not a gateway
-	// failure, so the access log must not raise it as an error.
-	c.Set(contexts.GinKeyExpectedClientError, true)
+	if !allowOptional {
+		return false
+	}
 
-	h.writeError(c, http.StatusForbidden, "ENDPOINT_NOT_PROXIED",
-		"this qoder endpoint is not proxied by the gateway")
+	_, ok := qoderOptionalPaths[path]
+
+	return ok
 }
 
 // exchange authenticates the issued key and returns a gateway-minted sat- token.
@@ -401,19 +547,71 @@ func (h *QoderGatewayHandlers) resolveIdentity(ctx context.Context, issued strin
 
 // upstreamAccessToken returns the gateway's own Qoder access token, exchanging the
 // official service account key when the cached one is about to expire.
+//
+// Concurrent callers share one exchange through singleflight, so a token refresh
+// never serializes unrelated requests behind its network round trip.
 func (h *QoderGatewayHandlers) upstreamAccessToken(ctx context.Context, settings *biz.QoderGatewaySettings, upstream *url.URL) (string, error) {
-	h.tokenMu.Lock()
-	defer h.tokenMu.Unlock()
-
-	if h.tokenCache != "" && h.tokenKey == settings.UpstreamKey &&
-		time.Now().Add(qoderUpstreamTokenMargin).Before(h.tokenExp) {
-		return h.tokenCache, nil
-	}
-
 	if settings.UpstreamKey == "" {
 		return "", fmt.Errorf("upstream_key is not configured")
 	}
 
+	cacheKey := settings.UpstreamKey + "|" + upstream.String()
+
+	if token, ok := h.cachedUpstreamToken(cacheKey); ok {
+		return token, nil
+	}
+
+	value, err, _ := h.tokenGroup.Do(cacheKey, func() (any, error) {
+		// Another caller may have refreshed while this one was waiting for the group.
+		if token, ok := h.cachedUpstreamToken(cacheKey); ok {
+			return token, nil
+		}
+
+		token, expiresAt, err := h.exchangeUpstreamToken(settings.UpstreamKey, upstream)
+		if err != nil {
+			return "", err
+		}
+
+		h.tokenMu.Lock()
+		h.tokenCache = token
+		h.tokenKey = cacheKey
+		h.tokenExp = expiresAt
+		h.tokenMu.Unlock()
+
+		return token, nil
+	})
+	if err != nil {
+		return "", err
+	}
+
+	token, _ := value.(string)
+
+	return token, nil
+}
+
+// cachedUpstreamToken returns the cached token when it belongs to the given
+// configuration and is not about to expire.
+func (h *QoderGatewayHandlers) cachedUpstreamToken(cacheKey string) (string, bool) {
+	h.tokenMu.Lock()
+	defer h.tokenMu.Unlock()
+
+	if h.tokenCache == "" || h.tokenKey != cacheKey {
+		return "", false
+	}
+
+	if !time.Now().Add(qoderUpstreamTokenMargin).Before(h.tokenExp) {
+		return "", false
+	}
+
+	return h.tokenCache, true
+}
+
+// exchangeUpstreamToken performs the credential exchange with the official key.
+//
+// It runs on a context detached from the caller so one client disconnecting cannot
+// fail every other request waiting on the same refresh, and it uses a client with
+// its own timeout because the streaming client intentionally has none.
+func (h *QoderGatewayHandlers) exchangeUpstreamToken(upstreamKey string, upstream *url.URL) (string, time.Time, error) {
 	payload, err := json.Marshal(map[string]any{
 		"grant_type":  "client_credentials",
 		"audience":    "qoder",
@@ -421,35 +619,38 @@ func (h *QoderGatewayHandlers) upstreamAccessToken(ctx context.Context, settings
 		"ttl_seconds": int(qoderTokenTTL.Seconds()),
 	})
 	if err != nil {
-		return "", err
+		return "", time.Time{}, err
 	}
 
 	target := *upstream
 	target.Path = joinPath(upstream.Path, QoderExchangePath)
 
+	ctx, cancel := context.WithTimeout(context.Background(), qoderUpstreamTokenTimeout)
+	defer cancel()
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target.String(), bytes.NewReader(payload))
 	if err != nil {
-		return "", err
+		return "", time.Time{}, err
 	}
 
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+settings.UpstreamKey)
+	req.Header.Set("Authorization", "Bearer "+upstreamKey)
 	req.Host = upstream.Host
 
-	resp, err := h.client.Do(req)
+	resp, err := h.tokenClient.Do(req)
 	if err != nil {
-		return "", err
+		return "", time.Time{}, err
 	}
 
 	defer func() { _ = resp.Body.Close() }()
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return "", err
+		return "", time.Time{}, err
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("upstream token exchange failed with status %d", resp.StatusCode)
+		return "", time.Time{}, fmt.Errorf("upstream token exchange failed with status %d", resp.StatusCode)
 	}
 
 	var body struct {
@@ -458,11 +659,11 @@ func (h *QoderGatewayHandlers) upstreamAccessToken(ctx context.Context, settings
 	}
 
 	if err := json.Unmarshal(raw, &body); err != nil {
-		return "", err
+		return "", time.Time{}, err
 	}
 
 	if body.AccessToken == "" {
-		return "", fmt.Errorf("upstream token exchange returned no access token")
+		return "", time.Time{}, fmt.Errorf("upstream token exchange returned no access token")
 	}
 
 	ttl := time.Duration(body.ExpiresIn) * time.Second
@@ -470,11 +671,7 @@ func (h *QoderGatewayHandlers) upstreamAccessToken(ctx context.Context, settings
 		ttl = qoderTokenTTL
 	}
 
-	h.tokenCache = body.AccessToken
-	h.tokenKey = settings.UpstreamKey
-	h.tokenExp = time.Now().Add(ttl)
-
-	return h.tokenCache, nil
+	return body.AccessToken, time.Now().Add(ttl), nil
 }
 
 // mintToken issues a gateway-signed sat- token for the caller.
@@ -664,6 +861,21 @@ func (h *QoderGatewayHandlers) proxy(c *gin.Context, settings *biz.QoderGatewayS
 		scanner = newQoderUsageScanner()
 	}
 
+	// Recording runs on every exit path: when the client hangs up mid-stream the
+	// upstream has already billed the tokens, so the usage must still be persisted.
+	defer func() {
+		if scanner == nil {
+			return
+		}
+
+		result, ok := scanner.Result()
+		if !ok {
+			return
+		}
+
+		h.recordUsage(c, identity, result, time.Since(started))
+	}()
+
 	flusher, canFlush := c.Writer.(http.Flusher)
 	buffer := make([]byte, qoderGatewayBufferSize)
 
@@ -699,17 +911,6 @@ func (h *QoderGatewayHandlers) proxy(c *gin.Context, settings *biz.QoderGatewayS
 			break
 		}
 	}
-
-	if scanner == nil {
-		return
-	}
-
-	result, ok := scanner.Result()
-	if !ok {
-		return
-	}
-
-	h.recordUsage(c, identity, result, time.Since(started))
 }
 
 // recordUsage persists the usage of one chat turn.

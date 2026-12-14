@@ -3,16 +3,26 @@ package biz
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"entgo.io/ent/dialect/sql"
 
 	"github.com/looplj/axonhub/internal/authz"
 	"github.com/looplj/axonhub/internal/ent"
 	"github.com/looplj/axonhub/internal/ent/apikey"
+	"github.com/looplj/axonhub/internal/ent/predicate"
 	"github.com/looplj/axonhub/internal/ent/request"
 	"github.com/looplj/axonhub/internal/ent/usagelog"
 	"github.com/looplj/axonhub/internal/objects"
 	"github.com/looplj/axonhub/llm"
+)
+
+const (
+	// qoderGatewayUsageWindowDays bounds the aggregation window. The usage_logs
+	// table has no index on format, so an unbounded aggregate would scan every row.
+	qoderGatewayUsageWindowDays = 30
+	// qoderGatewayUsageStatLimit caps how many API keys are returned.
+	qoderGatewayUsageStatLimit = 200
 )
 
 // QoderGatewayUsageFormat is the request format recorded for Qoder gateway traffic.
@@ -128,8 +138,13 @@ type QoderGatewayUsageStat struct {
 // QoderGatewayUsageStats aggregates the recorded Qoder usage per API key.
 //
 // It reads with a system bypass so the admin page can show the totals without
-// re-deriving them from the request listings.
-func (s *UsageLogService) QoderGatewayUsageStats(ctx context.Context) ([]QoderGatewayUsageStat, error) {
+// re-deriving them from the request listings; the caller is responsible for the
+// authorization decision (scope check and project scoping).
+//
+// projectID restricts the result to one project; pass 0 for an installation-wide
+// view. Only the last qoderGatewayUsageWindowDays of rows are aggregated so the
+// query keeps using the api_key_id/created_at index instead of scanning the table.
+func (s *UsageLogService) QoderGatewayUsageStats(ctx context.Context, projectID int) ([]QoderGatewayUsageStat, error) {
 	ctx = authz.WithSystemBypass(ctx, "qoder-gateway-usage-stats")
 	client := s.entFromContext(ctx)
 
@@ -145,11 +160,20 @@ func (s *UsageLogService) QoderGatewayUsageStats(ctx context.Context) ([]QoderGa
 
 	var results []queryResult
 
+	since := time.Now().AddDate(0, 0, -qoderGatewayUsageWindowDays)
+
+	predicates := []predicate.UsageLog{
+		usagelog.FormatEQ(QoderGatewayUsageFormat),
+		usagelog.APIKeyIDNotNil(),
+		usagelog.CreatedAtGTE(since),
+	}
+
+	if projectID > 0 {
+		predicates = append(predicates, usagelog.ProjectIDEQ(projectID))
+	}
+
 	err := client.UsageLog.Query().
-		Where(
-			usagelog.FormatEQ(QoderGatewayUsageFormat),
-			usagelog.APIKeyIDNotNil(),
-		).
+		Where(predicates...).
 		Modify(func(sel *sql.Selector) {
 			sel.Select(
 				sel.C(usagelog.FieldAPIKeyID),
@@ -159,7 +183,9 @@ func (s *UsageLogService) QoderGatewayUsageStats(ctx context.Context) ([]QoderGa
 				sql.As(sql.Sum(sel.C(usagelog.FieldTotalTokens)), "total_tokens"),
 				sql.As(sql.Sum(sel.C(usagelog.FieldPromptCachedTokens)), "cached_tokens"),
 				sql.As(sql.Sum(sel.C(usagelog.FieldCompletionReasoningTokens)), "reasoning_tokens"),
-			).GroupBy(sel.C(usagelog.FieldAPIKeyID))
+			).GroupBy(sel.C(usagelog.FieldAPIKeyID)).
+				OrderBy(sql.Desc("requests")).
+				Limit(qoderGatewayUsageStatLimit)
 		}).
 		Scan(ctx, &results)
 	if err != nil {
