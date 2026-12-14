@@ -441,8 +441,7 @@ func (h *QoderGatewayHandlers) serve(c *gin.Context, settings *biz.QoderGatewayS
 	// valid token would turn the gateway into an open relay to the whole upstream
 	// API surface, billed to the official key.
 	if !qoderPathAllowed(path, settings.AllowOptionalPaths) {
-		c.Set(contexts.GinKeyExpectedClientError, true)
-		h.writeError(c, http.StatusForbidden, "ENDPOINT_NOT_PROXIED",
+		h.refuse(c, http.StatusForbidden, "ENDPOINT_NOT_PROXIED",
 			"this qoder endpoint is not proxied by the gateway")
 
 		return
@@ -454,7 +453,7 @@ func (h *QoderGatewayHandlers) serve(c *gin.Context, settings *biz.QoderGatewayS
 		claims, err := h.verifyToken(token)
 		if err != nil {
 			log.Warn(c.Request.Context(), "qoder gateway: token rejected", zap.Error(err))
-			h.writeError(c, http.StatusUnauthorized, "TOKEN_INVALID", "invalid token")
+			h.refuse(c, http.StatusUnauthorized, "TOKEN_INVALID", "invalid token")
 
 			return
 		}
@@ -469,7 +468,7 @@ func (h *QoderGatewayHandlers) serve(c *gin.Context, settings *biz.QoderGatewayS
 	}
 
 	if _, ok := qoderSessionPaths[path]; ok {
-		h.writeError(c, http.StatusUnauthorized, "TOKEN_INVALID", "missing authorization token")
+		h.refuse(c, http.StatusUnauthorized, "TOKEN_INVALID", "missing authorization token")
 
 		return
 	}
@@ -507,7 +506,7 @@ func (h *QoderGatewayHandlers) exchange(c *gin.Context) {
 
 	issued := bearerToken(c.Request.Header.Get("Authorization"))
 	if issued == "" {
-		h.writeError(c, http.StatusUnauthorized, "TOKEN_INVALID", "missing authorization token")
+		h.refuse(c, http.StatusUnauthorized, "TOKEN_INVALID", "missing authorization token")
 
 		return
 	}
@@ -515,7 +514,7 @@ func (h *QoderGatewayHandlers) exchange(c *gin.Context) {
 	clientIP := c.ClientIP()
 	if !h.guard.allowIP(clientIP) {
 		log.Warn(ctx, "qoder gateway: exchange rate limited", zap.String("client_ip", clientIP))
-		h.writeError(c, http.StatusTooManyRequests, "RATE_LIMITED", "too many failed token exchanges")
+		h.refuse(c, http.StatusTooManyRequests, "RATE_LIMITED", "too many failed token exchanges")
 
 		return
 	}
@@ -527,7 +526,7 @@ func (h *QoderGatewayHandlers) exchange(c *gin.Context) {
 		h.guard.recordIPFailure(clientIP)
 		log.Warn(ctx, "qoder gateway: issued key rejected (recently failed)",
 			zap.String("client_ip", clientIP))
-		h.writeError(c, http.StatusUnauthorized, "TOKEN_INVALID", "invalid token")
+		h.refuse(c, http.StatusUnauthorized, "TOKEN_INVALID", "invalid token")
 
 		return
 	}
@@ -547,7 +546,7 @@ func (h *QoderGatewayHandlers) exchange(c *gin.Context) {
 		log.Warn(ctx, "qoder gateway: issued key rejected",
 			zap.String("client_ip", clientIP),
 			zap.Bool("cached", definitive), zap.Error(err))
-		h.writeError(c, http.StatusUnauthorized, "TOKEN_INVALID", "invalid token")
+		h.refuse(c, http.StatusUnauthorized, "TOKEN_INVALID", "invalid token")
 
 		return
 	}
@@ -831,7 +830,7 @@ func (h *QoderGatewayHandlers) proxy(c *gin.Context, settings *biz.QoderGatewayS
 		log.Warn(ctx, "qoder gateway: request body exceeds the limit",
 			zap.Int64("content_length", c.Request.ContentLength),
 			zap.Int64("limit", qoderGatewayMaxBodyBytes))
-		h.writeError(c, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "request body is too large")
+		h.refuse(c, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "request body is too large")
 
 		return
 	}
@@ -897,7 +896,7 @@ func (h *QoderGatewayHandlers) proxy(c *gin.Context, settings *biz.QoderGatewayS
 		if errors.As(err, &maxBytesErr) {
 			log.Warn(ctx, "qoder gateway: request body exceeded the limit while streaming",
 				zap.Int64("limit", qoderGatewayMaxBodyBytes))
-			h.writeError(c, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "request body is too large")
+			h.refuse(c, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "request body is too large")
 
 			return
 		}
@@ -1159,6 +1158,18 @@ func (h *QoderGatewayHandlers) writeError(c *gin.Context, status int, code, mess
 		"message":   message,
 		"timestamp": time.Now().UnixMilli(),
 	})
+}
+
+// refuse answers a request the gateway declines on purpose.
+//
+// These are the intended protocol answers to a client that sent something the
+// gateway refuses — a bad key, an invalid token, an unproxied path, an oversized
+// body. They are marked as expected so the access log keeps them out of the error
+// stream; without it a key enumeration attempt would fill the error log with one
+// line per attempt. The handler still logs the detail at WARN.
+func (h *QoderGatewayHandlers) refuse(c *gin.Context, status int, code, message string) {
+	c.Set(contexts.GinKeyExpectedClientError, true)
+	h.writeError(c, status, code, message)
 }
 
 // bearerToken extracts the token from an Authorization header.
