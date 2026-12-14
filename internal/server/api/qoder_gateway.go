@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -688,7 +689,10 @@ func (h *QoderGatewayHandlers) proxy(c *gin.Context, settings *biz.QoderGatewayS
 		}
 
 		if readErr != nil {
-			if readErr != io.EOF {
+			// The client may hang up mid-stream (for example when qodercn decides to
+			// compact and abandons the in-flight turn). That is a normal control
+			// flow, not a gateway failure, so it must not raise a warning.
+			if readErr != io.EOF && !errors.Is(readErr, context.Canceled) && ctx.Err() == nil {
 				log.Warn(ctx, "qoder gateway: upstream stream ended early", zap.Error(readErr))
 			}
 
