@@ -145,6 +145,10 @@ type QoderGatewayHandlers struct {
 	client    *http.Client
 	// tokenClient has its own timeout: the streaming client must not have one.
 	tokenClient *http.Client
+	// usageQueue persists chat turns on a fixed set of workers.
+	usageQueue *qoderUsageQueue
+	// guard absorbs repeated failed key exchanges.
+	guard *qoderExchangeGuard
 
 	settingsMu  sync.RWMutex
 	settings    *biz.QoderGatewaySettings
@@ -187,6 +191,16 @@ func NewQoderGatewayHandlers(system *biz.SystemService, auth *biz.AuthService, u
 			Transport: transport,
 			Timeout:   qoderUpstreamTokenTimeout,
 		},
+		usageQueue: newQoderUsageQueue(),
+		guard:      newQoderExchangeGuard(),
+	}
+}
+
+// Close drains the queued usage records. It is wired to the fx shutdown hook so a
+// graceful stop does not lose billing rows.
+func (h *QoderGatewayHandlers) Close(ctx context.Context) {
+	if h.usageQueue != nil {
+		h.usageQueue.close(ctx)
 	}
 }
 
@@ -498,9 +512,41 @@ func (h *QoderGatewayHandlers) exchange(c *gin.Context) {
 		return
 	}
 
+	clientIP := c.ClientIP()
+	if !h.guard.allowIP(clientIP) {
+		log.Warn(ctx, "qoder gateway: exchange rate limited", zap.String("client_ip", clientIP))
+		h.writeError(c, http.StatusTooManyRequests, "RATE_LIMITED", "too many failed token exchanges")
+
+		return
+	}
+
+	// A key that just failed is refused without a database lookup: retry storms on
+	// one bad key used to reach the cache and the store on every attempt.
+	keyHash := hashKey(issued)
+	if h.guard.isRejected(keyHash) {
+		h.guard.recordIPFailure(clientIP)
+		log.Warn(ctx, "qoder gateway: issued key rejected (recently failed)",
+			zap.String("client_ip", clientIP))
+		h.writeError(c, http.StatusUnauthorized, "TOKEN_INVALID", "invalid token")
+
+		return
+	}
+
 	identity, err := h.resolveIdentity(ctx, issued)
 	if err != nil {
-		log.Warn(ctx, "qoder gateway: issued key rejected", zap.Error(err))
+		// Only a definitive rejection is remembered. A transient store failure must
+		// not lock a valid key out for the whole TTL.
+		definitive := !strings.HasPrefix(issued, qoderIssuedKeyPrefix) ||
+			errors.Is(err, biz.ErrInvalidAPIKey)
+
+		if definitive {
+			h.guard.reject(keyHash)
+			h.guard.recordIPFailure(clientIP)
+		}
+
+		log.Warn(ctx, "qoder gateway: issued key rejected",
+			zap.String("client_ip", clientIP),
+			zap.Bool("cached", definitive), zap.Error(err))
 		h.writeError(c, http.StatusUnauthorized, "TOKEN_INVALID", "invalid token")
 
 		return
@@ -779,6 +825,17 @@ func signToken(secret, input string) string {
 func (h *QoderGatewayHandlers) proxy(c *gin.Context, settings *biz.QoderGatewaySettings, upstream *url.URL, identity qoderIdentity) {
 	ctx := c.Request.Context()
 
+	// A declared length over the limit is refused before any upstream work: no
+	// token exchange, no body read.
+	if c.Request.ContentLength > qoderGatewayMaxBodyBytes {
+		log.Warn(ctx, "qoder gateway: request body exceeds the limit",
+			zap.Int64("content_length", c.Request.ContentLength),
+			zap.Int64("limit", qoderGatewayMaxBodyBytes))
+		h.writeError(c, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "request body is too large")
+
+		return
+	}
+
 	upstreamToken, err := h.upstreamAccessToken(ctx, settings, upstream)
 	if err != nil {
 		log.Error(ctx, "qoder gateway: upstream credential unavailable", zap.Error(err))
@@ -787,13 +844,9 @@ func (h *QoderGatewayHandlers) proxy(c *gin.Context, settings *biz.QoderGatewayS
 		return
 	}
 
-	body, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, qoderGatewayMaxBodyBytes))
-	if err != nil {
-		log.Warn(ctx, "qoder gateway: failed to read request body", zap.Error(err))
-		h.writeError(c, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "request body is too large")
-
-		return
-	}
+	// The body is never parsed here, so it is streamed straight through instead of
+	// being buffered: a chat turn can carry hundreds of kilobytes.
+	body := http.MaxBytesReader(c.Writer, c.Request.Body, qoderGatewayMaxBodyBytes)
 
 	isChat := c.Request.URL.Path == QoderChatPath
 
@@ -801,13 +854,17 @@ func (h *QoderGatewayHandlers) proxy(c *gin.Context, settings *biz.QoderGatewayS
 	target.Path = joinPath(upstream.Path, c.Request.URL.Path)
 	target.RawQuery = c.Request.URL.RawQuery
 
-	req, err := http.NewRequestWithContext(ctx, c.Request.Method, target.String(), bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, c.Request.Method, target.String(), body)
 	if err != nil {
 		log.Error(ctx, "qoder gateway: failed to build upstream request", zap.Error(err))
 		h.writeError(c, http.StatusBadGateway, "UPSTREAM_ERROR", "failed to build upstream request")
 
 		return
 	}
+
+	// NewRequestWithContext cannot infer the length of an arbitrary reader, so the
+	// declared length is carried over explicitly; -1 keeps chunked encoding.
+	req.ContentLength = c.Request.ContentLength
 
 	for key, values := range c.Request.Header {
 		if _, hop := hopByHopHeaders[http.CanonicalHeaderKey(key)]; hop {
@@ -833,6 +890,18 @@ func (h *QoderGatewayHandlers) proxy(c *gin.Context, settings *biz.QoderGatewayS
 
 	resp, err := h.client.Do(req)
 	if err != nil {
+		// A chunked upload that exceeded the limit fails while the transport is
+		// reading the body; the response has not been written yet, so the correct
+		// status can still be returned.
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			log.Warn(ctx, "qoder gateway: request body exceeded the limit while streaming",
+				zap.Int64("limit", qoderGatewayMaxBodyBytes))
+			h.writeError(c, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "request body is too large")
+
+			return
+		}
+
 		log.Error(ctx, "qoder gateway: upstream request failed",
 			zap.String("path", c.Request.URL.Path), zap.Error(err))
 		h.writeError(c, http.StatusBadGateway, "UPSTREAM_ERROR", "upstream request failed")
@@ -913,17 +982,16 @@ func (h *QoderGatewayHandlers) proxy(c *gin.Context, settings *biz.QoderGatewayS
 	}
 }
 
-// recordUsage persists the usage of one chat turn.
+// recordUsage queues one chat turn for persistence.
 //
-// It runs detached from the request so a slow database write cannot hold the client
-// connection open after the stream has already been delivered.
+// The write is detached from the request so a slow database cannot hold the client
+// connection open after the stream has already been delivered, and it goes through
+// a bounded queue so a burst of turns cannot spawn an unbounded number of
+// goroutines waiting on connection pool slots.
 func (h *QoderGatewayHandlers) recordUsage(c *gin.Context, identity qoderIdentity, result qoderUsageResult, elapsed time.Duration) {
-	if h.usageLogs == nil || identity.APIKeyID <= 0 {
+	if h.usageLogs == nil || identity.APIKeyID <= 0 || h.usageQueue == nil {
 		return
 	}
-
-	ctx := context.WithoutCancel(c.Request.Context())
-	clientIP := c.ClientIP()
 
 	record := biz.QoderGatewayUsage{
 		APIKeyID:         identity.APIKeyID,
@@ -935,7 +1003,7 @@ func (h *QoderGatewayHandlers) recordUsage(c *gin.Context, identity qoderIdentit
 		CachedTokens:     result.CachedTokens,
 		ReasoningTokens:  result.ReasoningTokens,
 		Credits:          result.Usage.Credits,
-		ClientIP:         clientIP,
+		ClientIP:         c.ClientIP(),
 		DurationMs:       result.TotalDurationMs,
 		FirstTokenMs:     result.FirstTokenMs,
 	}
@@ -944,18 +1012,18 @@ func (h *QoderGatewayHandlers) recordUsage(c *gin.Context, identity qoderIdentit
 		record.DurationMs = elapsed.Milliseconds()
 	}
 
-	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				log.Error(ctx, "qoder gateway: panic while recording usage", zap.Any("panic", r))
-			}
-		}()
+	h.usageQueue.start(h.writeUsage)
+	h.usageQueue.enqueue(qoderUsageTask{
+		ctx:    context.WithoutCancel(c.Request.Context()),
+		record: record,
+	})
+}
 
-		if _, err := h.usageLogs.RecordQoderGatewayUsage(ctx, record); err != nil {
-			log.Error(ctx, "qoder gateway: failed to record usage",
-				zap.Int("api_key_id", record.APIKeyID), zap.Error(err))
-		}
-	}()
+// writeUsage persists one queued record.
+func (h *QoderGatewayHandlers) writeUsage(ctx context.Context, record biz.QoderGatewayUsage) error {
+	_, err := h.usageLogs.RecordQoderGatewayUsage(ctx, record)
+
+	return err
 }
 
 // qoderUsageResult is what the scanner extracted from one chat stream.
