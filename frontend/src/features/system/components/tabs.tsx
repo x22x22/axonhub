@@ -11,10 +11,11 @@ import { RetrySettings } from './retry-settings';
 import { StorageSettings } from './storage-settings';
 import { BackupSettings } from './backup-settings';
 import { ProxyPresetsSettings } from './proxy-presets-settings';
+import { QoderGatewaySettings } from './qoder-gateway-settings';
 import { WebhookSettings } from './webhook-settings';
 import { usePermissions } from '@/hooks/usePermissions';
 
-type SystemTabKey = 'general' | 'brand' | 'storage' | 'retry' | 'webhook' | 'proxy' | 'backup' | 'diagnostics' | 'about';
+type SystemTabKey = 'general' | 'brand' | 'storage' | 'retry' | 'webhook' | 'proxy' | 'qoder' | 'backup' | 'diagnostics' | 'about';
 
 interface SystemSettingsTabsProps {
   initialTab?: SystemTabKey;
@@ -70,6 +71,9 @@ export function SystemSettingsTabs({ initialTab }: SystemSettingsTabsProps) {
         <TabsTrigger value='proxy' data-value='proxy'>
           {t('system.tabs.proxy')}
         </TabsTrigger>
+        <TabsTrigger value='qoder' data-value='qoder'>
+          {t('system.tabs.qoder')}
+        </TabsTrigger>
         {isOwner && (
           <TabsTrigger value='diagnostics' data-value='diagnostics'>
             {t('system.tabs.diagnostics')}
@@ -102,6 +106,9 @@ export function SystemSettingsTabs({ initialTab }: SystemSettingsTabsProps) {
         </TabsContent>
         <TabsContent value='proxy' className='mt-0 p-0'>
           <ProxyPresetsSettings />
+        </TabsContent>
+        <TabsContent value='qoder' className='mt-0 p-0'>
+          <QoderGatewaySettings />
         </TabsContent>
         {isOwner && (
           <TabsContent value='diagnostics' className='mt-0 p-0'>

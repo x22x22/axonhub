@@ -1,0 +1,23 @@
+data:{"headers":{"Content-Type":["application/json"]},"body":"{\"choices\":[{\"delta\":{\"reasoning_content\":\"\",\"role\":\"assistant\"},\"index\":0}],\"created\":1797185862,\"id\":\"1762d7c1-6536-91df-853f-86a5db84a868\",\"model\":\"auto\",\"object\":\"chat.completion.chunk\"}","statusCodeValue":200,"statusCode":"OK"}
+
+data:{"headers":{"Content-Type":["application/json"]},"body":"{\"choices\":[{\"delta\":{\"reasoning_content\":\"The\"},\"index\":0}],\"created\":1797185862,\"id\":\"1762d7c1-6536-91df-853f-86a5db84a868\",\"model\":\"auto\",\"object\":\"chat.completion.chunk\"}","statusCodeValue":200,"statusCode":"OK"}
+
+data:{"headers":{"Content-Type":["application/json"]},"body":"{\"choices\":[{\"delta\":{\"reasoning_content\":\" user wants\"},\"index\":0}],\"created\":1797185862,\"id\":\"1762d7c1-6536-91df-853f-86a5db84a868\",\"model\":\"auto\",\"object\":\"chat.completion.chunk\"}","statusCodeValue":200,"statusCode":"OK"}
+
+data:{"headers":{"Content-Type":["application/json"]},"body":"{\"choices\":[{\"delta\":{\"reasoning_content\":\" me to reply\"},\"index\":0}],\"created\":1797185862,\"id\":\"1762d7c1-6536-91df-853f-86a5db84a868\",\"model\":\"auto\",\"object\":\"chat.completion.chunk\"}","statusCodeValue":200,"statusCode":"OK"}
+
+data:{"headers":{"Content-Type":["application/json"]},"body":"{\"choices\":[{\"delta\":{\"reasoning_content\":\" with just\"},\"index\":0}],\"created\":1797185862,\"id\":\"1762d7c1-6536-91df-853f-86a5db84a868\",\"model\":\"auto\",\"object\":\"chat.completion.chunk\"}","statusCodeValue":200,"statusCode":"OK"}
+
+data:{"headers":{"Content-Type":["application/json"]},"body":"{\"choices\":[{\"delta\":{\"reasoning_content\":\" two letters: OK.\"},\"index\":0}],\"created\":1797185862,\"id\":\"1762d7c1-6536-91df-853f-86a5db84a868\",\"model\":\"auto\",\"object\":\"chat.completion.chunk\"}","statusCodeValue":200,"statusCode":"OK"}
+
+data:{"headers":{"Content-Type":["application/json"]},"body":"{\"choices\":[{\"delta\":{\"content\":\"OK\"},\"index\":0}],\"created\":1797185862,\"id\":\"1762d7c1-6536-91df-853f-86a5db84a868\",\"model\":\"auto\",\"object\":\"chat.completion.chunk\"}","statusCodeValue":200,"statusCode":"OK"}
+
+data:{"headers":{"Content-Type":["application/json"]},"body":"{\"choices\":[{\"delta\":{\"content\":\"\"},\"finish_reason\":\"stop\",\"index\":0}],\"created\":1797185862,\"id\":\"1762d7c1-6536-91df-853f-86a5db84a868\",\"model\":\"auto\",\"object\":\"chat.completion.chunk\"}","statusCodeValue":200,"statusCode":"OK"}
+
+data:{"headers":{"Content-Type":["application/json"]},"body":"{\"choices\":[],\"created\":1797185862,\"id\":\"1762d7c1-6536-91df-853f-86a5db84a868\",\"model\":\"auto\",\"object\":\"chat.completion.chunk\",\"usage\":{\"billable\":true,\"completion_tokens\":17,\"completion_tokens_details\":{\"reasoning_tokens\":15},\"credits\":0.559081864,\"original_credits\":0.559081864,\"prompt_tokens\":27602,\"prompt_tokens_details\":{\"cached_tokens\":2560},\"total_tokens\":27619}}","statusCodeValue":200,"statusCode":"OK"}
+
+data:{"headers":{"Content-Type":["application/json"]},"body":"[DONE]","statusCodeValue":200,"statusCode":"OK"}
+
+event:finish
+data:{"firstTokenDuration":544,"totalDuration":675,"serverDuration":302}
+

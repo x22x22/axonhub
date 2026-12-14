@@ -34,6 +34,7 @@ type Resolver struct {
 	roleService                    *biz.RoleService
 	traceService                   *biz.TraceService
 	threadService                  *biz.ThreadService
+	usageLogService                *biz.UsageLogService
 	channelOverrideTemplateService *biz.ChannelOverrideTemplateService
 	modelService                   *biz.ModelService
 	backupService                  *backup.BackupService
@@ -91,6 +92,7 @@ func NewSchema(
 			roleService:                    roleService,
 			traceService:                   traceService,
 			threadService:                  threadService,
+			usageLogService:                usageLogService,
 			channelOverrideTemplateService: channelOverrideTemplateService,
 			modelService:                   modelService,
 			backupService:                  backupService,

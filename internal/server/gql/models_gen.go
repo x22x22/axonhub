@@ -488,6 +488,15 @@ type UpdateProjectUserInput struct {
 	RemoveRoleIDs []*objects.GUID `json:"removeRoleIDs,omitempty"`
 }
 
+type UpdateQoderGatewaySettingsInput struct {
+	Enabled            bool     `json:"enabled"`
+	Domains            []string `json:"domains"`
+	Upstream           string   `json:"upstream"`
+	UpstreamKey        *string  `json:"upstreamKey,omitempty"`
+	TokenSecret        *string  `json:"tokenSecret,omitempty"`
+	AllowOptionalPaths *bool    `json:"allowOptionalPaths,omitempty"`
+}
+
 type UpdateUserAgentPassThroughSettingsInput struct {
 	Enabled bool `json:"enabled"`
 }
