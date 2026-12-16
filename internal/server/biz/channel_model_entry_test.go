@@ -101,6 +101,9 @@ func TestChannel_GetUnifiedModels(t *testing.T) {
 				{RequestModel: "custom/deepseek-chat", ActualModel: "deepseek-chat", Source: "prefix"},
 				{RequestModel: "gpt-4", ActualModel: "openai/gpt-4", Source: "auto_trim"},
 				{RequestModel: "gpt4", ActualModel: "openai/gpt-4", Source: "mapping"},
+				// Extra model prefix applies to auto-trimmed and mapped names too.
+				{RequestModel: "custom/gpt-4", ActualModel: "openai/gpt-4", Source: "auto_trim"},
+				{RequestModel: "custom/gpt4", ActualModel: "openai/gpt-4", Source: "mapping"},
 			},
 		},
 		{
@@ -199,8 +202,9 @@ func TestChannel_GetUnifiedModels(t *testing.T) {
 			expected: []ChannelModelEntry{
 				{RequestModel: "custom/openai/gpt-4", ActualModel: "openai/gpt-4", Source: "prefix"},
 				{RequestModel: "custom/deepseek-chat", ActualModel: "deepseek-chat", Source: "prefix"},
-				{RequestModel: "gpt-4", ActualModel: "openai/gpt-4", Source: "auto_trim"},
-				{RequestModel: "gpt4", ActualModel: "openai/gpt-4", Source: "mapping"},
+				// With an extra prefix, hideOriginalModels keeps only prefixed access names.
+				{RequestModel: "custom/gpt-4", ActualModel: "openai/gpt-4", Source: "auto_trim"},
+				{RequestModel: "custom/gpt4", ActualModel: "openai/gpt-4", Source: "mapping"},
 			},
 		},
 		{

@@ -946,6 +946,17 @@ func (ch *Channel) GetModelEntries() map[string]ChannelModelEntry {
 						Source:       "auto_trim",
 					}
 				}
+				// Extra model prefix applies to the auto-trimmed name as well.
+				if prefix := ch.Settings.ExtraModelPrefix; prefix != "" && !strings.HasPrefix(trimmedModel, prefix+"/") {
+					prefixedTrimmed := prefix + "/" + trimmedModel
+					if _, exists := entries[prefixedTrimmed]; !exists {
+						entries[prefixedTrimmed] = ChannelModelEntry{
+							RequestModel: prefixedTrimmed,
+							ActualModel:  model,
+							Source:       "auto_trim",
+						}
+					}
+				}
 			}
 		}
 	}
@@ -964,6 +975,18 @@ func (ch *Channel) GetModelEntries() map[string]ChannelModelEntry {
 				if ch.Settings.HideMappedModels {
 					delete(entries, mapping.To)
 				}
+				// Extra model prefix applies to the mapped alias as well. A mapping
+				// whose "from" already carries the prefix is not prefixed again.
+				if prefix := ch.Settings.ExtraModelPrefix; prefix != "" && !strings.HasPrefix(mapping.From, prefix+"/") {
+					prefixedFrom := prefix + "/" + mapping.From
+					if _, exists := entries[prefixedFrom]; !exists {
+						entries[prefixedFrom] = ChannelModelEntry{
+							RequestModel: prefixedFrom,
+							ActualModel:  mapping.To,
+							Source:       "mapping",
+						}
+					}
+				}
 			}
 		}
 	}
@@ -975,6 +998,22 @@ func (ch *Channel) GetModelEntries() map[string]ChannelModelEntry {
 		for key, entry := range entries {
 			if entry.Source == "direct" {
 				delete(entries, key)
+			}
+		}
+
+		// With an extra model prefix configured, the unprefixed name of a
+		// transformed model (e.g. a mapped alias) is also an original name: hide
+		// it when its prefixed counterpart exists, so the prefixed name is the
+		// only way to reach the channel.
+		if prefix := ch.Settings.ExtraModelPrefix; prefix != "" {
+			prefixKey := prefix + "/"
+			for key := range entries {
+				if strings.HasPrefix(key, prefixKey) {
+					continue
+				}
+				if _, ok := entries[prefixKey+key]; ok {
+					delete(entries, key)
+				}
 			}
 		}
 	}
