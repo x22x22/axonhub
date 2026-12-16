@@ -946,6 +946,17 @@ func (ch *Channel) GetModelEntries() map[string]ChannelModelEntry {
 						Source:       "auto_trim",
 					}
 				}
+				// Extra model prefix applies to the auto-trimmed name as well.
+				if prefix := ch.Settings.ExtraModelPrefix; prefix != "" && !strings.HasPrefix(trimmedModel, prefix+"/") {
+					prefixedTrimmed := prefix + "/" + trimmedModel
+					if _, exists := entries[prefixedTrimmed]; !exists {
+						entries[prefixedTrimmed] = ChannelModelEntry{
+							RequestModel: prefixedTrimmed,
+							ActualModel:  model,
+							Source:       "auto_trim",
+						}
+					}
+				}
 			}
 		}
 	}
@@ -964,35 +975,23 @@ func (ch *Channel) GetModelEntries() map[string]ChannelModelEntry {
 				if ch.Settings.HideMappedModels {
 					delete(entries, mapping.To)
 				}
+				// Extra model prefix applies to the mapped alias as well. A mapping
+				// whose "from" already carries the prefix is not prefixed again.
+				if prefix := ch.Settings.ExtraModelPrefix; prefix != "" && !strings.HasPrefix(mapping.From, prefix+"/") {
+					prefixedFrom := prefix + "/" + mapping.From
+					if _, exists := entries[prefixedFrom]; !exists {
+						entries[prefixedFrom] = ChannelModelEntry{
+							RequestModel: prefixedFrom,
+							ActualModel:  mapping.To,
+							Source:       "mapping",
+						}
+					}
+				}
 			}
 		}
 	}
 
-	// 5. Extra model prefix applies to every access name, not only the supported
-	// model names. A mapped alias or an auto-trimmed name must also be reachable
-	// with the prefix ("<prefix>/<alias>"). A name that already carries the prefix
-	// (a mapped alias may itself be written with it) is not prefixed again.
-	if ch.Settings.ExtraModelPrefix != "" {
-		prefix := ch.Settings.ExtraModelPrefix + "/"
-		keys := make([]string, 0, len(entries))
-		for key := range entries {
-			keys = append(keys, key)
-		}
-		for _, key := range keys {
-			if strings.HasPrefix(key, prefix) {
-				continue
-			}
-			prefixedModel := prefix + key
-			if _, exists := entries[prefixedModel]; exists {
-				continue
-			}
-			entry := entries[key]
-			entry.RequestModel = prefixedModel
-			entries[prefixedModel] = entry
-		}
-	}
-
-	// 6. Hide original models if configured
+	// 5. Hide original models if configured
 	// When hideOriginalModels is enabled, remove direct models from the entries
 	// This allows only transformed models (prefix, auto_trim, mapping) to be exposed
 	if ch.Settings.HideOriginalModels {
