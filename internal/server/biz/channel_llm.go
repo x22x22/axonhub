@@ -968,13 +968,53 @@ func (ch *Channel) GetModelEntries() map[string]ChannelModelEntry {
 		}
 	}
 
-	// 5. Hide original models if configured
+	// 5. Extra model prefix applies to every access name, not only the supported
+	// model names. A mapped alias or an auto-trimmed name must also be reachable
+	// with the prefix ("<prefix>/<alias>"). A name that already carries the prefix
+	// (a mapped alias may itself be written with it) is not prefixed again.
+	if ch.Settings.ExtraModelPrefix != "" {
+		prefix := ch.Settings.ExtraModelPrefix + "/"
+		keys := make([]string, 0, len(entries))
+		for key := range entries {
+			keys = append(keys, key)
+		}
+		for _, key := range keys {
+			if strings.HasPrefix(key, prefix) {
+				continue
+			}
+			prefixedModel := prefix + key
+			if _, exists := entries[prefixedModel]; exists {
+				continue
+			}
+			entry := entries[key]
+			entry.RequestModel = prefixedModel
+			entries[prefixedModel] = entry
+		}
+	}
+
+	// 6. Hide original models if configured
 	// When hideOriginalModels is enabled, remove direct models from the entries
 	// This allows only transformed models (prefix, auto_trim, mapping) to be exposed
 	if ch.Settings.HideOriginalModels {
 		for key, entry := range entries {
 			if entry.Source == "direct" {
 				delete(entries, key)
+			}
+		}
+
+		// With an extra model prefix configured, the unprefixed name of a
+		// transformed model (e.g. a mapped alias) is also an original name: hide
+		// it when its prefixed counterpart exists, so the prefixed name is the
+		// only way to reach the channel.
+		if prefix := ch.Settings.ExtraModelPrefix; prefix != "" {
+			prefixKey := prefix + "/"
+			for key := range entries {
+				if strings.HasPrefix(key, prefixKey) {
+					continue
+				}
+				if _, ok := entries[prefixKey+key]; ok {
+					delete(entries, key)
+				}
 			}
 		}
 	}
